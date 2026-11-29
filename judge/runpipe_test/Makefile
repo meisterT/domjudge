@@ -12,7 +12,7 @@ TESTCASES_OUTPUTS = $(TESTCASES:=/output.txt) $(TESTCASES:=/stderr.txt)
 
 TESTCASES_TARGETS = $(TESTCASES:%=testcase/%)
 
-test: test_interaction_log_run test_interactive_features $(TESTCASES_TARGETS)
+test: test_interaction_log_run test_ebpf_object_run test_interactive_features $(TESTCASES_TARGETS)
 
 test_interaction_log: test_interaction_log.cc ../interaction_log.h
 	$(CXX) $(CXXFLAGS) -I.. -o $@ $<
@@ -22,6 +22,18 @@ test_interaction_log_run: test_interaction_log
 	@printf "\033[32;1mRunning InteractionLog unit tests\033[0m\n"
 	@printf "========================\n"
 	./test_interaction_log
+
+../runguard_ebpf.o:
+	$(MAKE) -C .. runguard_ebpf.o
+
+test_ebpf_object: test_ebpf_object.cc ../runguard_ebpf.h ../runguard_ebpf_shared.h ../runguard_ebpf.o
+	$(CXX) $(CXXFLAGS) -I.. -o $@ test_ebpf_object.cc ../runguard_ebpf.o $(LIBBPF)
+
+test_ebpf_object_run: test_ebpf_object
+	@printf "========================\n"
+	@printf "\033[32;1mRunning eBPF ELF object verification\033[0m\n"
+	@printf "========================\n"
+	./test_ebpf_object
 
 test_interactive_features:
 	@printf "========================\n"
@@ -51,6 +63,6 @@ test/%:
 	$(CC) $(CFLAGS) -o $@ $<
 
 clean-l:
-	-rm -f test_interaction_log $(TESTCASES_JUDGE) $(TESTCASES_SOLUTION) $(TESTCASES_OUTPUTS)
+	-rm -f test_interaction_log test_ebpf_object $(TESTCASES_JUDGE) $(TESTCASES_SOLUTION) $(TESTCASES_OUTPUTS)
 
-.PHONY: test test_interaction_log_run test_interactive_features
+.PHONY: test test_interaction_log_run test_ebpf_object_run test_interactive_features

@@ -2,3 +2,4 @@ judge
 solution
 *.txt
 test_interaction_log
+test_ebpf_object
