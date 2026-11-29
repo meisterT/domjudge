@@ -16,11 +16,11 @@ $(SUBST_FILES): %: %.in $(TOPDIR)/paths.mk
 evict: evict.c $(LIBHEADERS) $(LIBSOURCES)
 	$(CC) $(CFLAGS) -o $@ $< $(LIBSOURCES)
 
-runguard: runguard.cc $(LIBHEADERS) $(LIBSOURCES) $(TOPDIR)/etc/runguard-config.h
+runguard: runguard.cc interaction_log.h $(LIBHEADERS) $(LIBSOURCES) $(TOPDIR)/etc/runguard-config.h
 	$(CXX) $(CXXFLAGS) -o $@ $< $(LIBSOURCES) $(LIBCGROUP)
 
-runpipe: runpipe.cc $(LIBHEADERS) $(LIBSOURCES)
-	$(CXX) $(CXXFLAGS) -static -o $@ $< $(LIBSOURCES)
+runpipe: runguard
+	ln -sf runguard $@
 
 install-judgehost:
 	$(INSTALL_PROG) -t $(DESTDIR)$(judgehost_libjudgedir) \
@@ -29,7 +29,8 @@ install-judgehost:
 	$(INSTALL_DATA) -t $(DESTDIR)$(judgehost_libjudgedir) \
 		judgedaemon.main.php run-interactive.sh
 	$(INSTALL_PROG) -t $(DESTDIR)$(judgehost_bindir) \
-		judgedaemon runguard runpipe create_cgroups
+		judgedaemon runguard create_cgroups
+	ln -sf runguard $(DESTDIR)$(judgehost_bindir)/runpipe
 
 clean-l:
 	-rm -f $(TARGETS) $(TARGETS:%=%$(OBJEXT))

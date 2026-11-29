@@ -122,7 +122,6 @@ fi
 SCRIPTDIR="$DJ_LIBJUDGEDIR"
 GAINROOT="sudo -n"
 RUNGUARD="$DJ_BINDIR/runguard"
-RUNPIPE="$DJ_BINDIR/runpipe"
 PROGRAM="execdir/program"
 
 logmsg $LOG_INFO "starting '$0', PID = $$"
@@ -176,9 +175,6 @@ cp "$TESTIN" "$WORKDIR/testdata.in"
 
 # shellcheck disable=SC2174
 mkdir -p -m 0711 ../../bin ../../dj-bin ../../dev
-# copy a support program for interactive problems:
-cp -pL "$RUNPIPE" ../../dj-bin/runpipe
-chmod a+rx        ../../dj-bin/runpipe
 
 # If we need to create a writable temp directory, do so
 if [ "$CREATE_WRITABLE_TEMP_DIR" ]; then
@@ -196,6 +192,8 @@ if [ $COMBINED_RUN_COMPARE -eq 1 ]; then
 	# feedback directory, and perhaps access to the test answers (but
 	# only the original that lives outside the chroot).
 	mkdir feedback
+	chmod a+w feedback
+	export FILELIMIT
 	RUNARGS="$RUNARGS $TESTOUT compare.meta feedback"
 fi
 

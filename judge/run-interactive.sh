@@ -1,4 +1,4 @@
-#!/bin/sh
+#!/bin/bash
 
 # Run wrapper-script to be called from 'testcase_run.sh'.
 #
@@ -34,6 +34,38 @@ FEEDBACK="$1"; shift
 
 MYDIR="$(dirname $0)"
 
-# Run the program while redirecting its stdin/stdout to 'runjury' via
-# 'runpipe'. Note that "$@" expands to separate, quoted arguments.
-exec ../../dj-bin/runpipe ${DEBUG:+-v} -M "$META" -o "$PROGOUT" "$MYDIR/runjury" "$TESTIN" "$TESTOUT" "$FEEDBACK" = "$@"
+# Split incoming `[sudo] runguard [opts...] -- <solution...>` at `--` so we can
+# pass interactive options directly to runguard and run both validator and
+# solution under a single runguard supervisor.
+RUNGUARD_ARGS=()
+SOLUTION_ARGS=()
+found_sep=0
+for arg in "$@"; do
+	if [ "$found_sep" -eq 0 ] && [ "$arg" = "--" ]; then
+		found_sep=1
+		continue
+	fi
+	if [ "$found_sep" -eq 0 ]; then
+		RUNGUARD_ARGS+=("$arg")
+	else
+		SOLUTION_ARGS+=("$arg")
+	fi
+done
+
+if [ "$found_sep" -eq 1 ]; then
+	LOGSIZE_OPT=()
+	if [ -n "${FILELIMIT:-}" ]; then
+		LOGSIZE_OPT=("--interaction-logsize=$FILELIMIT")
+	fi
+	exec "${RUNGUARD_ARGS[@]}" \
+		--interactive \
+		--interaction-log="$PROGOUT" \
+		"${LOGSIZE_OPT[@]}" \
+		--validator-meta="$META" \
+		-- \
+		"$MYDIR/runjury" "$TESTIN" "$TESTOUT" "$FEEDBACK" = "${SOLUTION_ARGS[@]}"
+else
+	# Fallback if invoked without a runguard `--` separator.
+	exec ../../dj-bin/runpipe ${DEBUG:+-v} -M "$META" -o "$PROGOUT" \
+		"$MYDIR/runjury" "$TESTIN" "$TESTOUT" "$FEEDBACK" = "$@"
+fi

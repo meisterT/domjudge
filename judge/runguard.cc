@@ -65,6 +65,9 @@
 #include <sys/sysinfo.h>
 #include <vector>
 #include <string>
+#include <chrono>
+#include <fstream>
+#include "interaction_log.h"
 
 #define PROGRAM "runguard"
 #define VERSION DOMJUDGE_VERSION "/" REVISION
@@ -141,7 +144,13 @@ int be_quiet;
 int show_help;
 int show_version;
 int in_error_handling = 0;
-pid_t runpipe_pid = -1;
+
+bool interactive_mode = false;
+bool is_runpipe_compat = false;
+std::string interaction_log_file;
+size_t interaction_logsize = 0;
+std::string validator_meta_file;
+double validator_grace = 2.0;
 
 bool is_cgroup_v2 = false;
 
@@ -154,6 +163,7 @@ size_t streamsize;
 int use_splice;
 
 pid_t child_pid = -1;
+pid_t validator_pid = -1;
 
 int received_signal = -1;
 int signal_pipe[2] = {-1, -1};
@@ -184,7 +194,11 @@ struct option const long_opts[] = {
 	{"environment",no_argument,       nullptr,         'E'},
 	{"variable",   required_argument, nullptr,         'V'},
 	{"outmeta",    required_argument, nullptr,         'M'},
-	{"runpipepid", required_argument, nullptr,         'U'},
+	{"interactive",no_argument,       nullptr,         'I'},
+	{"interaction-log", required_argument, nullptr,    'O'},
+	{"interaction-logsize", required_argument, nullptr,'L'},
+	{"validator-meta",  required_argument, nullptr,    'W'},
+	{"validator-grace", required_argument, nullptr,    'G'},
 	{"verbose",    no_argument,       nullptr,         'v'},
 	{"quiet",      no_argument,       nullptr,         'q'},
 	{"help",       no_argument,       &show_help,       1 },
@@ -291,9 +305,9 @@ void error(int errnum, const char *format, ...)
 	}
 
 	/* Make sure that all children are killed before terminating */
-	if ( child_pid > 0) {
+	if ( child_pid > 0 || validator_pid > 0 ) {
 		verbose("sending SIGKILL");
-		if ( kill(-child_pid,SIGKILL)!=0 && errno!=ESRCH ) {
+		if ( child_pid > 0 && kill(-child_pid,SIGKILL)!=0 && errno!=ESRCH ) {
 			fprintf(stderr,"unable to send SIGKILL to children while terminating "
 					"due to previous error: %s\n", strerror(errno));
 			/*
@@ -302,6 +316,10 @@ void error(int errnum, const char *format, ...)
 			 * in testcase_run.sh, as the runuser may still be
 			 * running processes
 			 */
+		}
+		if ( validator_pid > 0 && kill(-validator_pid,SIGKILL)!=0 && errno!=ESRCH ) {
+			fprintf(stderr,"unable to send SIGKILL to validator while terminating "
+					"due to previous error: %s\n", strerror(errno));
 		}
 
 		/* Wait a while to make sure the process is killed by now. */
@@ -372,8 +390,15 @@ Run COMMAND with restrictions.\n\
                            (in form KEY=VALUE;KEY2=VALUE2); may be passed\n\
                            multiple times\n\
   -M, --outmeta=FILE     write metadata (runtime, exitcode, etc.) to FILE\n\
-  -U, --runpipepid=PID   process ID of runpipe to send SIGUSR1 signal when\n\
-                           timelimit is reached\n");
+  -I, --interactive      run VALIDATOR [ARGS...] = SOLUTION [ARGS...] interactively\n\
+  -O, --interaction-log=FILE\n\
+                         write timestamped interaction log to FILE\n\
+  -L, --interaction-logsize=SIZE\n\
+                         limit interaction log tail ring-buffer to SIZE kB\n\
+  -W, --validator-meta=FILE\n\
+                         write validator/interaction metadata to FILE\n\
+  -G, --validator-grace=TIME\n\
+                         seconds to wait for validator exit after solution (default 2.0)\n");
 	printf("\
   -v, --verbose          display some extra warnings and information\n\
   -q, --quiet            suppress all warnings and verbose output\n\
@@ -741,10 +766,6 @@ void kill_process_group(pid_t pgid, int first_sig, bool escalate_sigkill)
 void terminate_child(int sig)
 {
 	if ( sig == SIGALRM ) {
-		if ( runpipe_pid > 0 ) {
-			warning("sending SIGUSR1 to runpipe");
-			kill(runpipe_pid, SIGUSR1);
-		}
 		walllimit_reached |= hard_timelimit;
 		warning("timelimit exceeded (hard wall time): aborting command");
 	} else {
@@ -925,6 +946,17 @@ size_t read_optarg_kb(const char *desc, long minval, size_t overflow_val)
 		return overflow_val;
 	}
 	return val * 1024;
+}
+
+double read_optarg_nonneg_double(const char *desc)
+{
+	char *ptr;
+	errno = 0;
+	double val = strtod(optarg, &ptr);
+	if ( errno || *ptr != '\0' || !finite(val) || val < 0.0 ) {
+		error(errno, "invalid %s specified: `%s'", desc, optarg);
+	}
+	return val;
 }
 
 void read_optarg_time(const char *desc, double *times)
@@ -1292,6 +1324,529 @@ size_t collect_direct_stream_bytes(int fd)
 	return written;
 }
 
+static void resize_pipe(int fd)
+{
+#if __gnu_linux__
+	static int max_pipe_size = -1;
+	if ( max_pipe_size == -2 ) return;
+	if ( max_pipe_size == -1 ) {
+		FILE *f = fopen("/proc/sys/fs/pipe-max-size", "r");
+		if ( f == nullptr || fscanf(f, "%d", &max_pipe_size) != 1 ) {
+			max_pipe_size = -2;
+		}
+		if ( f != nullptr ) fclose(f);
+		if ( max_pipe_size == -2 ) return;
+	}
+	int new_size = fcntl(fd, F_SETPIPE_SZ, max_pipe_size);
+	if ( new_size != -1 ) verbose("set pipe fd %d to size %d", fd, new_size);
+#else
+	(void)fd;
+#endif
+}
+
+static bool write_all_pipe(int fd, const char *data, size_t size)
+{
+	size_t offset = 0;
+	while ( offset < size ) {
+		ssize_t n = write(fd, data + offset, size - offset);
+		if ( n < 0 ) return false; /* Break on EPIPE/EINTR so signals aren't blocked. */
+		offset += static_cast<size_t>(n);
+	}
+	return true;
+}
+
+static void close_if_open(int &fd)
+{
+	if ( fd >= 0 ) {
+		close(fd);
+		fd = -1;
+	}
+}
+
+struct InteractivePipes {
+	int val_stdin = -1, val_stdout = -1;
+	int sol_stdin = -1, sol_stdout = -1;
+	int val_to_proxy = -1, proxy_to_sol = -1;
+	int sol_to_proxy = -1, proxy_to_val = -1;
+
+	static void make_pipe(int fds[2])
+	{
+		if ( pipe2(fds, O_CLOEXEC) != 0 ) error(errno, "creating interactive pipe");
+		resize_pipe(fds[0]);
+		resize_pipe(fds[1]);
+	}
+
+	void setup_direct()
+	{
+		int p_v2s[2], p_s2v[2];
+		make_pipe(p_v2s);
+		make_pipe(p_s2v);
+		val_stdout = p_v2s[1];
+		sol_stdin  = p_v2s[0];
+		sol_stdout = p_s2v[1];
+		val_stdin  = p_s2v[0];
+	}
+
+	void setup_proxy()
+	{
+		int p1[2], p2[2], p3[2], p4[2];
+		make_pipe(p1);
+		make_pipe(p2);
+		make_pipe(p3);
+		make_pipe(p4);
+
+		val_stdout   = p1[1];
+		val_to_proxy = p1[0];
+		set_non_blocking(val_to_proxy);
+
+		proxy_to_sol = p2[1];
+		sol_stdin    = p2[0];
+
+		sol_stdout   = p3[1];
+		sol_to_proxy = p3[0];
+		set_non_blocking(sol_to_proxy);
+
+		proxy_to_val = p4[1];
+		val_stdin    = p4[0];
+	}
+
+	void close_child_ends()
+	{
+		close_if_open(val_stdin);
+		close_if_open(val_stdout);
+		close_if_open(sol_stdin);
+		close_if_open(sol_stdout);
+	}
+
+	void close_all()
+	{
+		close_child_ends();
+		close_if_open(val_to_proxy);
+		close_if_open(proxy_to_sol);
+		close_if_open(sol_to_proxy);
+		close_if_open(proxy_to_val);
+	}
+};
+
+static void runpipe_usage()
+{
+	printf("\
+Usage: %s [OPTION]... COMMAND1 [ARGS...] = COMMAND2 [ARGS...]\n\
+Run two commands with stdin/stdout bi-directionally connected.\n\
+\n\
+  -o, --outprog=FILE          write interaction transcript to FILE\n\
+  -L, --logsize=SIZE          limit interaction log tail ring-buffer to SIZE kB\n\
+  -s, --streamsize=SIZE       limit second program stdout to SIZE kB\n\
+  -M, --outmeta=FILE          write metadata (runtime, exitcode, etc.) to FILE\n\
+  -G, --validator-grace=TIME  seconds to wait for first command after second exits\n\
+  -v, --verbose               display some extra warnings and information\n\
+  -h, --help                  display this help and exit\n\
+      --version               output version information and exit\n\
+\n\
+Arguments starting with a `=' must be escaped by prepending an extra `='.\n",
+	       progname);
+	exit(0);
+}
+
+static void parse_interactive_commands(int argc, char **argv, int start_optind,
+                                       std::vector<std::string> storage[2],
+                                       std::vector<char *> out_argv[2])
+{
+	size_t cur = 0;
+	for (int i = start_optind; i < argc; i++) {
+		std::string arg = argv[i];
+		if ( arg == "=" ) {
+			if ( ++cur >= 2 ) error(0, "too many commands specified for interactive mode");
+			continue;
+		}
+		if ( arg.size() >= 2 && arg[0] == '=' && arg[1] == '=' ) arg = arg.substr(1);
+		storage[cur].push_back(arg);
+	}
+	if ( storage[0].empty() || storage[1].empty() ) {
+		error(0, "interactive mode requires two commands separated by '='");
+	}
+	for (size_t p = 0; p < 2; p++) {
+		for (auto &s : storage[p]) out_argv[p].push_back(&s[0]);
+		out_argv[p].push_back(nullptr);
+	}
+}
+
+static pid_t spawn_validator(std::vector<char *> &val_argv, InteractivePipes &pipes, bool use_cgroups)
+{
+	pid_t pid = fork();
+	if ( pid < 0 ) error(errno, "cannot fork validator");
+	if ( pid != 0 ) return pid;
+
+	signal(SIGCHLD, SIG_DFL);
+	signal(SIGTERM, SIG_DFL);
+	signal(SIGALRM, SIG_DFL);
+	signal(SIGPIPE, SIG_DFL);
+
+	if ( setsid() == -1 ) error(errno, "setsid failed in validator");
+
+	if ( use_cgroups ) {
+		if ( use_group ) {
+			if ( setgid(rungid) ) error(errno, "cannot set validator group ID to `%d'", rungid);
+			if ( setgroups(0, nullptr) ) error(errno, "cannot clear validator auxiliary groups");
+		}
+		if ( use_user ) {
+			if ( setuid(runuid) ) error(errno, "cannot set validator user ID to `%d'", runuid);
+		} else {
+			if ( setuid(getuid()) ) error(errno, "cannot reset validator user ID");
+		}
+		if ( geteuid() == 0 || getuid() == 0 ) {
+			error(0, "root privileges not dropped for validator. Do not run judgedaemon as root.");
+		}
+	}
+
+	if ( dup2(pipes.val_stdin, STDIN_FILENO) < 0 ) error(errno, "redirecting validator stdin");
+	if ( dup2(pipes.val_stdout, STDOUT_FILENO) < 0 ) error(errno, "redirecting validator stdout");
+	pipes.close_all();
+	if ( outputmeta && metafile != nullptr ) fclose(metafile);
+
+	execvp(val_argv[0], val_argv.data());
+	error(errno, "cannot start validator `%s'", val_argv[0]);
+	return -1;
+}
+
+static pid_t spawn_solution(std::vector<char *> &sol_argv, InteractivePipes &pipes, bool use_cgroups)
+{
+	pid_t pid = fork();
+	if ( pid < 0 ) error(errno, "cannot fork solution");
+	if ( pid != 0 ) return pid;
+
+	signal(SIGCHLD, SIG_DFL);
+	signal(SIGTERM, SIG_DFL);
+	signal(SIGALRM, SIG_DFL);
+	signal(SIGPIPE, SIG_DFL);
+
+	if ( use_cgroups ) {
+		setrestrictions();
+	} else {
+		if ( setsid() == -1 ) error(errno, "setsid failed in solution");
+	}
+
+	if ( dup2(pipes.sol_stdin, STDIN_FILENO) < 0 ) error(errno, "redirecting solution stdin");
+	if ( dup2(pipes.sol_stdout, STDOUT_FILENO) < 0 ) error(errno, "redirecting solution stdout");
+	if ( use_direct_fd[STDERR_FILENO] && child_redirfd[STDERR_FILENO] != STDERR_FILENO ) {
+		if ( dup2(child_redirfd[STDERR_FILENO], STDERR_FILENO) < 0 ) {
+			error(errno, "redirecting solution stderr");
+		}
+		close(child_redirfd[STDERR_FILENO]);
+	}
+	pipes.close_all();
+	if ( outputmeta && metafile != nullptr ) fclose(metafile);
+
+	execvp(sol_argv[0], sol_argv.data());
+	error(errno, "cannot start solution `%s'", sol_argv[0]);
+	return -1;
+}
+
+static int run_interactive(int argc, char **argv, int start_optind, bool use_cgroups)
+{
+	std::vector<std::string> cmd_storage[2];
+	std::vector<char *> proc_argv[2];
+	parse_interactive_commands(argc, argv, start_optind, cmd_storage, proc_argv);
+
+	auto total_start = std::chrono::steady_clock::now();
+
+	if ( use_cgroups ) {
+		setup_sandbox_environment();
+	}
+
+	/* Solution stderr connects directly to file (bounded by RLIMIT_FSIZE). */
+	use_direct_fd[STDOUT_FILENO] = false;
+	if ( redir_stderr || !is_runpipe_compat ) {
+		setup_direct_or_pipe_stream(STDERR_FILENO, redir_stderr != 0, stderrfilename, false);
+	}
+
+	InteractionLog interaction_log;
+	if ( !interaction_log_file.empty() &&
+	     !interaction_log.open_file(interaction_log_file, interaction_logsize) ) {
+		error(errno, "failed to create interaction log file at %s", interaction_log_file.c_str());
+	}
+
+	signal(SIGPIPE, SIG_IGN);
+	setup_signal_pipe(true, false);
+
+	bool val_exited = false, sol_exited = false;
+	int val_status = 0, sol_status = 0;
+	pid_t first_exited_pid = -1;
+	bool timelimit_hit = false;
+	bool sol_streamsize_exceeded = false;
+	bool val_grace_armed = false;
+	bool val_terminated_by_grace = false;
+	std::chrono::steady_clock::time_point val_grace_deadline{};
+	size_t total_bytes_transferred = 0;
+	size_t sol_stdout_bytes = 0;
+
+	bool want_tap = (!interaction_log_file.empty() || limit_streamsize);
+	bool need_proxy = want_tap;
+	InteractivePipes pipes;
+	if ( need_proxy ) {
+		pipes.setup_proxy();
+	} else {
+		pipes.setup_direct();
+	}
+
+	validator_pid = spawn_validator(proc_argv[0], pipes, use_cgroups);
+	child_pid     = spawn_solution(proc_argv[1], pipes, use_cgroups);
+	verbose("validator pid = %d, solution pid = %d", validator_pid, child_pid);
+
+	if ( use_cgroups && !use_user ) {
+		if ( setuid(getuid()) != 0 ) error(errno, "setting watchdog uid");
+	}
+
+	if ( gettimeofday(&starttime, nullptr) ) error(errno, "getting time");
+	if ( times(&startticks) == (clock_t)-1 ) error(errno, "getting start clock ticks");
+	pipes.close_child_ends();
+	arm_walltime_timer();
+
+	int epoll_fd = epoll_create1(EPOLL_CLOEXEC);
+	if ( epoll_fd < 0 ) error(errno, "creating epoll");
+
+	auto epoll_add = [&](int fd) {
+		struct epoll_event ev{};
+		ev.events = EPOLLIN;
+		ev.data.fd = fd;
+		if ( epoll_ctl(epoll_fd, EPOLL_CTL_ADD, fd, &ev) != 0 ) {
+			error(errno, "adding fd %d to epoll", fd);
+		}
+	};
+	epoll_add(signal_pipe[PIPE_OUT]);
+	if ( need_proxy ) {
+		epoll_add(pipes.val_to_proxy);
+		epoll_add(pipes.sol_to_proxy);
+	}
+
+	auto arm_validator_grace = [&]() {
+		if ( !val_exited && !val_grace_armed && validator_grace > 0.0 ) {
+			val_grace_armed = true;
+			auto grace_ms = static_cast<long long>(validator_grace * 1000.0);
+			val_grace_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(grace_ms);
+		}
+	};
+
+	auto pump_interactive_pipe = [&](int from_idx) {
+		int &read_fd  = (from_idx == 0) ? pipes.val_to_proxy : pipes.sol_to_proxy;
+		int &write_fd = (from_idx == 0) ? pipes.proxy_to_sol : pipes.proxy_to_val;
+		bool peer_exited = (from_idx == 0) ? sol_exited : val_exited;
+		char dir_char = (from_idx == 0) ? '>' : '<';
+		char eof_char = (from_idx == 0) ? ']' : '[';
+
+		const size_t PUMP_BUF = 64 * 1024;
+		char buf[PUMP_BUF];
+		while ( read_fd >= 0 ) {
+			ssize_t nread = read(read_fd, buf, PUMP_BUF);
+			if ( nread == 0 ) {
+				interaction_log.write_eof(eof_char);
+				close_if_open(write_fd);
+				close_if_open(read_fd);
+				return;
+			}
+			if ( nread < 0 ) {
+				if ( errno == EINTR ) continue;
+				if ( errno == EAGAIN || errno == EWOULDBLOCK ) return;
+				error(errno, "reading interactive pipe from #%d", from_idx);
+			}
+
+			size_t count = static_cast<size_t>(nread);
+			total_bytes_transferred += count;
+
+			if ( from_idx == 1 ) {
+				size_t prev_bytes = sol_stdout_bytes;
+				sol_stdout_bytes += count;
+				if ( limit_streamsize && sol_stdout_bytes > streamsize ) {
+					size_t allowed = (prev_bytes < streamsize) ? (streamsize - prev_bytes) : 0;
+					if ( allowed > 0 && !peer_exited && write_fd >= 0 ) {
+						write_all_pipe(write_fd, buf, allowed);
+						interaction_log.write_data(buf, allowed, dir_char);
+					}
+					if ( !sol_streamsize_exceeded ) {
+						sol_streamsize_exceeded = true;
+						warning("output limit exceeded (streamsize)");
+						close_if_open(read_fd);
+						close_if_open(write_fd);
+						close_if_open(pipes.proxy_to_sol);
+						if ( !sol_exited ) kill_process_group(child_pid, SIGXFSZ, true);
+					}
+					return;
+				}
+			}
+
+			if ( !peer_exited && write_fd >= 0 && !write_all_pipe(write_fd, buf, count) && errno == EPIPE ) {
+				close_if_open(write_fd);
+			}
+			interaction_log.write_data(buf, count, dir_char);
+		}
+	};
+
+	const int MAX_EVENTS = 8;
+	struct epoll_event events[MAX_EVENTS];
+
+	while ( !val_exited || !sol_exited ) {
+		int timeout_ms = -1;
+		if ( val_grace_armed && !val_exited && !val_terminated_by_grace ) {
+			auto now = std::chrono::steady_clock::now();
+			timeout_ms = (now >= val_grace_deadline)
+			    ? 0
+			    : max(1, static_cast<int>(
+			                 std::chrono::duration_cast<std::chrono::milliseconds>(
+			                     val_grace_deadline - now).count()));
+		}
+
+		int num_events = epoll_wait(epoll_fd, events, MAX_EVENTS, timeout_ms);
+		if ( num_events == -1 ) {
+			if ( errno == EINTR ) continue;
+			error(errno, "waiting in interactive epoll");
+		}
+		if ( num_events == 0 && val_grace_armed && !val_exited && !val_terminated_by_grace ) {
+			val_terminated_by_grace = true;
+			warning("validator did not exit within %.3fs after solution; terminating", validator_grace);
+			kill_process_group(validator_pid, SIGTERM, true);
+			continue;
+		}
+
+		for (int e = 0; e < num_events; e++) {
+			int fd = events[e].data.fd;
+			if ( fd == signal_pipe[PIPE_OUT] ) {
+				uint8_t sigbuf[32];
+				ssize_t n;
+				while ( (n = read(signal_pipe[PIPE_OUT], sigbuf, sizeof(sigbuf))) > 0 ) {
+					for (ssize_t k = 0; k < n; k++) {
+						int sig = sigbuf[k];
+						if ( sig == SIGALRM && !timelimit_hit ) {
+							timelimit_hit = true;
+							walllimit_reached |= hard_timelimit;
+							received_signal = SIGALRM;
+							warning("timelimit exceeded (hard wall time): aborting command");
+							if ( !sol_exited ) kill_process_group(child_pid, SIGTERM, true);
+							arm_validator_grace();
+						} else if ( sig == SIGTERM ) {
+							received_signal = SIGTERM;
+							if ( !val_exited ) kill_process_group(validator_pid, SIGTERM, !is_runpipe_compat);
+							if ( !sol_exited ) kill_process_group(child_pid, SIGTERM, !is_runpipe_compat);
+						}
+					}
+				}
+
+				int st = 0;
+				pid_t pid;
+				while ( (pid = waitpid(-1, &st, WNOHANG)) > 0 ) {
+					if ( first_exited_pid == -1 && !timelimit_hit ) first_exited_pid = pid;
+					if ( pid == validator_pid ) {
+						val_exited = true;
+						val_status = st;
+						if ( need_proxy ) {
+							pump_interactive_pipe(0);
+							pipes.close_all();
+						}
+					} else if ( pid == child_pid ) {
+						sol_exited = true;
+						sol_status = st;
+						if ( need_proxy ) {
+							pump_interactive_pipe(1);
+							pipes.close_all();
+						}
+						arm_validator_grace();
+					}
+				}
+				if ( pid == -1 && errno != ECHILD ) error(errno, "waiting on interactive child");
+			} else if ( fd == pipes.val_to_proxy ) {
+				pump_interactive_pipe(0);
+			} else if ( fd == pipes.sol_to_proxy ) {
+				pump_interactive_pipe(1);
+			}
+		}
+	}
+
+	pipes.close_all();
+	close(epoll_fd);
+	close(signal_pipe[PIPE_OUT]);
+	close(signal_pipe[PIPE_IN]);
+
+	if ( !interaction_log.close_file() ) error(errno, "failed to close interaction log file");
+	disarm_walltime_timer();
+
+	if ( times(&endticks) == (clock_t)-1 ) error(errno, "getting end clock ticks");
+	if ( gettimeofday(&endtime, nullptr) ) error(errno, "getting time");
+
+	size_t sol_stderr_bytes = collect_direct_stream_bytes(STDERR_FILENO);
+
+	bool sol_hit_sigxfsz = false;
+	int sol_exitcode = decode_child_status(sol_status, &sol_hit_sigxfsz);
+
+	double cputime = 0.0;
+	if ( use_cgroups ) {
+		finalize_cgroups_and_drop_root(&cputime);
+	}
+
+	if ( outputmeta ) {
+		bool stderr_trunc = (use_direct_fd[STDERR_FILENO] && sol_hit_sigxfsz &&
+		                     sol_stderr_bytes >= streamsize);
+		write_solution_meta(sol_exitcode, cputime, sol_streamsize_exceeded, stderr_trunc,
+		                    0, sol_stdout_bytes, sol_stderr_bytes);
+	}
+
+	int val_exitcode = WIFEXITED(val_status) ? WEXITSTATUS(val_status) : -1;
+	if ( !validator_meta_file.empty() ) {
+		auto total_us = std::chrono::duration_cast<std::chrono::microseconds>(
+		                    std::chrono::steady_clock::now() - total_start).count();
+		std::ofstream vmeta(validator_meta_file);
+		if ( vmeta.fail() ) {
+			error(errno, "failed to open validator meta file at %s", validator_meta_file.c_str());
+		}
+		vmeta << "exitcode: " << val_exitcode << "\n"
+		      << "bytes-transferred: " << total_bytes_transferred << "\n"
+		      << "total-duration-us: " << total_us << "\n"
+		      << "validator-exited-first: "
+		      << (first_exited_pid == validator_pid ? "true" : "false") << "\n";
+	}
+
+	if ( val_exitcode != -1 ) return val_exitcode;
+	error(0, "the first process crashed! exited with signal %d",
+	      WIFSIGNALED(val_status) ? WTERMSIG(val_status) : 0);
+	return 1;
+}
+
+static int parse_runpipe_compat(int argc, char **argv)
+{
+	struct option const runpipe_long_opts[] = {
+		{"outprog",         required_argument, nullptr,       'o'},
+		{"logsize",         required_argument, nullptr,       'L'},
+		{"streamsize",      required_argument, nullptr,       's'},
+		{"outmeta",         required_argument, nullptr,       'M'},
+		{"validator-grace", required_argument, nullptr,       'G'},
+		{"verbose",         no_argument,       nullptr,       'v'},
+		{"help",            no_argument,       &show_help,    1  },
+		{"version",         no_argument,       &show_version, 1  },
+		{ nullptr,          0,                 nullptr,       0  }
+	};
+	int opt;
+	while ( (opt = getopt_long(argc, argv, "+o:L:s:M:G:vh", runpipe_long_opts, nullptr)) != -1 ) {
+		switch ( opt ) {
+		case 0: break;
+		case 'o': interaction_log_file = optarg; break;
+		case 'L': interaction_logsize = read_optarg_kb("interaction logsize", 0, (size_t)LONG_MAX); break;
+		case 's': limit_streamsize = 1; streamsize = read_optarg_kb("streamsize limit", 0, (size_t)LONG_MAX); break;
+		case 'M': validator_meta_file = optarg; break;
+		case 'G': validator_grace = read_optarg_nonneg_double("validator grace"); break;
+		case 'v': be_verbose = 1; break;
+		case 'h': show_help = 1; break;
+		case ':':
+		case '?': error(0, "unknown option or missing argument `%c'", optopt); break;
+		default:  error(0, "getopt returned character code `%c' ??", (char)opt);
+		}
+	}
+	if ( show_help ) runpipe_usage();
+	if ( show_version ) version("runpipe", VERSION);
+	if ( argc <= optind ) error(0, "no command specified");
+
+	bool use_cgroups = (geteuid() == 0);
+	if ( use_cgroups ) is_cgroup_v2 = cgroup_is_v2();
+	return run_interactive(argc, argv, optind, use_cgroups);
+}
+
 int main(int argc, char **argv)
 {
 	int   ret;
@@ -1304,6 +1859,15 @@ int main(int argc, char **argv)
 
 	if ( gettimeofday(&progstarttime,nullptr) ) error(errno,"getting time");
 
+	/* Detect invocation via `runpipe` symlink for backwards compatibility. */
+	const char *base = strrchr(progname, '/');
+	base = (base != nullptr) ? (base + 1) : progname;
+	if ( strcmp(base, "runpipe") == 0 ) {
+		is_runpipe_compat = true;
+		interactive_mode = true;
+		validator_grace = 0.0;
+	}
+
 	/* Parse command-line options */
 	use_root = use_walltime = use_cputime = use_user = no_coredump = 0;
 	outputmeta = walllimit_reached = cpulimit_reached = 0;
@@ -1314,8 +1878,13 @@ int main(int argc, char **argv)
 	be_verbose = be_quiet = 0;
 	show_help = show_version = 0;
 	opterr = 0;
+
+	if ( is_runpipe_compat ) {
+		return parse_runpipe_compat(argc, argv);
+	}
+
 	char *ptr;
-	while ( (opt = getopt_long(argc,argv,"+r:u:g:d:t:C:m:f:p:P:co:e:s:EV:M:vqU:",long_opts,(int *) 0))!=-1 ) {
+	while ( (opt = getopt_long(argc,argv,"+r:u:g:d:t:C:m:f:p:P:co:e:s:EV:M:IO:L:W:G:vq",long_opts,(int *) 0))!=-1 ) {
 		switch ( opt ) {
 		case 0:   /* long-only option */
 			break;
@@ -1403,14 +1972,26 @@ int main(int argc, char **argv)
 			outputmeta = 1;
 			metafilename = strdup(optarg);
 			break;
+		case 'I': /* interactive mode */
+			interactive_mode = true;
+			break;
+		case 'O': /* interaction log file */
+			interaction_log_file = optarg;
+			break;
+		case 'L': /* interaction log size limit (kB) */
+			interaction_logsize = read_optarg_kb("interaction logsize", 0, (size_t)LONG_MAX);
+			break;
+		case 'W': /* validator meta file */
+			validator_meta_file = optarg;
+			break;
+		case 'G': /* validator grace period */
+			validator_grace = read_optarg_nonneg_double("validator grace");
+			break;
 		case 'v': /* verbose option */
 			be_verbose = 1;
 			break;
 		case 'q': /* quiet option */
 			be_quiet = 1;
-			break;
-		case 'U':
-			runpipe_pid = strtol(optarg, &ptr, 10);
 			break;
 		case ':': /* getopt error */
 		case '?':
@@ -1465,6 +2046,10 @@ int main(int argc, char **argv)
 			}
 		}
 		if ( ptr==nullptr || runuid<=0 ) error(0,"illegal user specified: %d",runuid);
+	}
+
+	if ( interactive_mode ) {
+		return run_interactive(argc, argv, optind, true);
 	}
 
 	/* Connect regular-file stdout/stderr directly (enforcing --streamsize via

@@ -271,6 +271,34 @@ test_meta() {
 	expect_meta 'output-truncated: stderr'
 }
 
+test_interactive_runguard() {
+	ilog=$(mktemp -p "$judgehost_tmpdir")
+	vmeta=$(mktemp -p "$judgehost_tmpdir")
+	chmod go+rwx "$ilog" "$vmeta"
+
+	# Interactive echo round-trip: validator exits 42, solution exits 0.
+	set +e
+	sudo $RUNGUARD $RUNGUARD_OPTIONS -t 2 -M "$META" \
+		--interactive -O "$ilog" -L 4 -W "$vmeta" -G 0.5 -- \
+		/bin/sh -c 'echo ping; read -r line; [ "$line" = "ping" ] && exit 42 || exit 43' \
+		= \
+		/bin/sh -c 'read -r line; echo "$line"' > "$LOG1" 2> "$LOG2"
+	rc=$?
+	set -e
+	[ "$rc" -eq 42 ] || fail "interactive runguard expected exit 42, got $rc (stderr: $(head -n5 "$LOG2"))"
+	expect_meta 'exitcode: 0'
+	expect_file "$vmeta" 'exitcode: 42'
+	expect_file "$ilog" 'ping'
+
+	# Stuck validator is killed promptly after solution exits via -G 0.3.
+	exec_check_fail sudo $RUNGUARD $RUNGUARD_OPTIONS -t 5 -M "$META" \
+		--interactive -W "$vmeta" -G 0.3 -- \
+		/bin/sh -c 'sleep 30; exit 42' = /bin/sh -c 'exit 0'
+	expect_stderr 'validator did not exit'
+
+	rm -f "$ilog" "$vmeta"
+}
+
 any_test_failed=0
 only_func=$1
 for func in $(compgen -o nosort -A function test_); do

@@ -12,7 +12,7 @@ TESTCASES_OUTPUTS = $(TESTCASES:=/output.txt) $(TESTCASES:=/stderr.txt)
 
 TESTCASES_TARGETS = $(TESTCASES:%=testcase/%)
 
-test: test_interaction_log_run $(TESTCASES_TARGETS)
+test: test_interaction_log_run test_interactive_features $(TESTCASES_TARGETS)
 
 test_interaction_log: test_interaction_log.cc ../interaction_log.h
 	$(CXX) $(CXXFLAGS) -I.. -o $@ $<
@@ -22,6 +22,12 @@ test_interaction_log_run: test_interaction_log
 	@printf "\033[32;1mRunning InteractionLog unit tests\033[0m\n"
 	@printf "========================\n"
 	./test_interaction_log
+
+test_interactive_features:
+	@printf "========================\n"
+	@printf "\033[32;1mRunning interactive feature tests\033[0m\n"
+	@printf "========================\n"
+	./test_interactive_features.sh ../runpipe
 
 testcase/%: TESTCASE = $*
 testcase/%: %/judge %/solution
@@ -47,4 +53,4 @@ test/%:
 clean-l:
 	-rm -f test_interaction_log $(TESTCASES_JUDGE) $(TESTCASES_SOLUTION) $(TESTCASES_OUTPUTS)
 
-.PHONY: test test_interaction_log_run
+.PHONY: test test_interaction_log_run test_interactive_features
