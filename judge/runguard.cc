@@ -68,6 +68,7 @@
 #include <chrono>
 #include <fstream>
 #include "interaction_log.h"
+#include "runguard_ebpf.h"
 
 #define PROGRAM "runguard"
 #define VERSION DOMJUDGE_VERSION "/" REVISION
@@ -151,6 +152,8 @@ std::string interaction_log_file;
 size_t interaction_logsize = 0;
 std::string validator_meta_file;
 double validator_grace = 2.0;
+int disable_ebpf = 0;
+int require_ebpf = 0;
 
 bool is_cgroup_v2 = false;
 
@@ -199,6 +202,8 @@ struct option const long_opts[] = {
 	{"interaction-logsize", required_argument, nullptr,'L'},
 	{"validator-meta",  required_argument, nullptr,    'W'},
 	{"validator-grace", required_argument, nullptr,    'G'},
+	{"no-ebpf",    no_argument,       &disable_ebpf,    1 },
+	{"require-ebpf",no_argument,      &require_ebpf,    1 },
 	{"verbose",    no_argument,       nullptr,         'v'},
 	{"quiet",      no_argument,       nullptr,         'q'},
 	{"help",       no_argument,       &show_help,       1 },
@@ -398,7 +403,9 @@ Run COMMAND with restrictions.\n\
   -W, --validator-meta=FILE\n\
                          write validator/interaction metadata to FILE\n\
   -G, --validator-grace=TIME\n\
-                         seconds to wait for validator exit after solution (default 2.0)\n");
+                         seconds to wait for validator exit after solution (default 2.0)\n\
+      --no-ebpf          disable eBPF pipe tap; always use userspace proxy\n\
+      --require-ebpf     fail if eBPF pipe tap cannot be loaded/attached\n");
 	printf("\
   -v, --verbose          display some extra warnings and information\n\
   -q, --quiet            suppress all warnings and verbose output\n\
@@ -1439,6 +1446,8 @@ Run two commands with stdin/stdout bi-directionally connected.\n\
   -s, --streamsize=SIZE       limit second program stdout to SIZE kB\n\
   -M, --outmeta=FILE          write metadata (runtime, exitcode, etc.) to FILE\n\
   -G, --validator-grace=TIME  seconds to wait for first command after second exits\n\
+      --no-ebpf               disable eBPF pipe tap; always use userspace proxy\n\
+      --require-ebpf          fail if eBPF pipe tap cannot be loaded/attached\n\
   -v, --verbose               display some extra warnings and information\n\
   -h, --help                  display this help and exit\n\
       --version               output version information and exit\n\
@@ -1580,13 +1589,66 @@ static int run_interactive(int argc, char **argv, int start_optind, bool use_cgr
 	size_t total_bytes_transferred = 0;
 	size_t sol_stdout_bytes = 0;
 
+	if ( disable_ebpf && require_ebpf ) {
+		error(0, "--no-ebpf and --require-ebpf are mutually exclusive");
+	}
+
 	bool want_tap = (!interaction_log_file.empty() || limit_streamsize);
 	bool need_proxy = want_tap;
+	bool using_ebpf = false;
+	EbpfPipeTap ebpf_tap;
 	InteractivePipes pipes;
-	if ( need_proxy ) {
-		pipes.setup_proxy();
-	} else {
+
+	if ( want_tap && !disable_ebpf ) {
+		std::string ebpf_err;
 		pipes.setup_direct();
+		bool ok = ebpf_tap.load(be_verbose != 0, &ebpf_err) &&
+		          ebpf_tap.track_pipe(pipes.val_stdout, RUNGUARD_DIR_VALIDATOR_TO_SOL,
+		                              !interaction_log_file.empty(), false, 0, 0, &ebpf_err) &&
+		          ebpf_tap.track_pipe(pipes.sol_stdout, RUNGUARD_DIR_SOL_TO_VALIDATOR,
+		                              !interaction_log_file.empty(), limit_streamsize != 0,
+		                              streamsize, SIGXFSZ, &ebpf_err) &&
+		          ebpf_tap.attach(
+		              [&](const runguard_pipe_event_hdr &hdr, const char *payload) {
+			              char dir_char = (hdr.dir == RUNGUARD_DIR_VALIDATOR_TO_SOL) ? '>' : '<';
+			              char eof_char = (hdr.dir == RUNGUARD_DIR_VALIDATOR_TO_SOL) ? ']' : '[';
+			              int64_t ms = ebpf_tap.elapsed_ms(hdr.ts_ns);
+			              if ( hdr.kind == RUNGUARD_EVENT_DATA ) {
+				              interaction_log.write_data(payload, hdr.len, dir_char, ms);
+			              } else if ( hdr.kind == RUNGUARD_EVENT_EOF ) {
+				              interaction_log.write_eof(eof_char, ms);
+			              } else if ( hdr.kind == RUNGUARD_EVENT_LIMIT_EXCEEDED &&
+			                          hdr.dir == RUNGUARD_DIR_SOL_TO_VALIDATOR &&
+			                          !sol_streamsize_exceeded ) {
+				              sol_streamsize_exceeded = true;
+				              warning("output limit exceeded (streamsize)");
+				              if ( !sol_exited && child_pid > 0 ) {
+					              kill_process_group(child_pid, SIGXFSZ, true);
+				              }
+			              }
+		              },
+		              &ebpf_err);
+		if ( ok ) {
+			using_ebpf = true;
+			need_proxy = false;
+			verbose("using zero-hop eBPF interactive pipe tap");
+		} else {
+			pipes.close_all();
+			ebpf_tap.reset();
+			if ( require_ebpf ) {
+				error(0, "eBPF interactive tap required but unavailable: %s", ebpf_err.c_str());
+			}
+			verbose("eBPF interactive pipe tap unavailable (%s); falling back to userspace proxy",
+			        ebpf_err.c_str());
+		}
+	}
+
+	if ( !using_ebpf ) {
+		if ( need_proxy ) {
+			pipes.setup_proxy();
+		} else {
+			pipes.setup_direct();
+		}
 	}
 
 	validator_pid = spawn_validator(proc_argv[0], pipes, use_cgroups);
@@ -1614,6 +1676,10 @@ static int run_interactive(int argc, char **argv, int start_optind, bool use_cgr
 		}
 	};
 	epoll_add(signal_pipe[PIPE_OUT]);
+	int ebpf_fd = using_ebpf ? ebpf_tap.epoll_fd() : -1;
+	if ( ebpf_fd >= 0 ) {
+		epoll_add(ebpf_fd);
+	}
 	if ( need_proxy ) {
 		epoll_add(pipes.val_to_proxy);
 		epoll_add(pipes.sol_to_proxy);
@@ -1756,8 +1822,30 @@ static int run_interactive(int argc, char **argv, int start_optind, bool use_cgr
 				pump_interactive_pipe(0);
 			} else if ( fd == pipes.sol_to_proxy ) {
 				pump_interactive_pipe(1);
+			} else if ( using_ebpf && fd == ebpf_fd ) {
+				ebpf_tap.consume();
 			}
 		}
+	}
+
+	if ( using_ebpf ) {
+		ebpf_tap.detach();
+		ebpf_tap.consume();
+		runguard_ebpf_stats st{};
+		if ( ebpf_tap.read_stats(&st) ) {
+			total_bytes_transferred = static_cast<size_t>(
+			    st.total_bytes[RUNGUARD_DIR_VALIDATOR_TO_SOL] +
+			    st.total_bytes[RUNGUARD_DIR_SOL_TO_VALIDATOR]);
+			sol_stdout_bytes = static_cast<size_t>(
+			    st.total_bytes[RUNGUARD_DIR_SOL_TO_VALIDATOR]);
+			if ( st.streamsize_exceeded[RUNGUARD_DIR_SOL_TO_VALIDATOR] ) {
+				sol_streamsize_exceeded = true;
+			}
+			if ( st.dropped_bytes > 0 ) {
+				interaction_log.note_kernel_dropped(static_cast<size_t>(st.dropped_bytes));
+			}
+		}
+		ebpf_tap.reset();
 	}
 
 	pipes.close_all();
@@ -1817,6 +1905,8 @@ static int parse_runpipe_compat(int argc, char **argv)
 		{"streamsize",      required_argument, nullptr,       's'},
 		{"outmeta",         required_argument, nullptr,       'M'},
 		{"validator-grace", required_argument, nullptr,       'G'},
+		{"no-ebpf",         no_argument,       &disable_ebpf, 1  },
+		{"require-ebpf",    no_argument,       &require_ebpf, 1  },
 		{"verbose",         no_argument,       nullptr,       'v'},
 		{"help",            no_argument,       &show_help,    1  },
 		{"version",         no_argument,       &show_version, 1  },

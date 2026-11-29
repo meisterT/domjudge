@@ -31,8 +31,8 @@ runguard_ebpf.bpf.h: runguard_ebpf.bpf.o
 runguard_ebpf.o: runguard_ebpf.cc runguard_ebpf.h runguard_ebpf_shared.h runguard_ebpf.bpf.h
 	$(CXX) $(CXXFLAGS) -c -o $@ $<
 
-runguard: runguard.cc interaction_log.h $(LIBHEADERS) $(LIBSOURCES) $(TOPDIR)/etc/runguard-config.h
-	$(CXX) $(CXXFLAGS) -o $@ $< $(LIBSOURCES) $(LIBCGROUP)
+runguard: runguard.cc interaction_log.h runguard_ebpf.h runguard_ebpf_shared.h runguard_ebpf.o $(LIBHEADERS) $(LIBSOURCES) $(TOPDIR)/etc/runguard-config.h
+	$(CXX) $(CXXFLAGS) -o $@ $< runguard_ebpf.o $(LIBSOURCES) $(LIBCGROUP) $(LIBBPF)
 
 runpipe: runguard
 	ln -sf runguard $@

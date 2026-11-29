@@ -61,3 +61,35 @@ set -e
 [ "$rc" -eq 42 ] || fail "expected validator exit 42 after OLE kill, got $rc"
 grep -q 'output limit exceeded' "$TMPDIR_TEST/ole.err" || fail "expected output limit exceeded warning"
 pass "interactive --streamsize enforcement (-s)"
+
+# 4. --no-ebpf forces userspace proxy cleanly
+NOEBPF_LOG="$TMPDIR_TEST/noebpf.log"
+set +e
+"$RUNPIPE" --no-ebpf -o "$NOEBPF_LOG" \
+	/bin/sh -c 'echo PING; read -r line; [ "$line" = "PONG" ] && exit 42; exit 43' \
+	= \
+	/bin/sh -c 'read -r line; [ "$line" = "PING" ] && echo PONG'
+rc=$?
+set -e
+[ "$rc" -eq 42 ] || fail "--no-ebpf expected exit 42, got $rc"
+grep -q 'PING' "$NOEBPF_LOG" && grep -q 'PONG' "$NOEBPF_LOG" || fail "--no-ebpf transcript missing PING/PONG"
+pass "interactive --no-ebpf userspace proxy mode"
+
+# 5. --require-ebpf either runs with live eBPF (privileged BTF host) or fails explicitly
+set +e
+"$RUNPIPE" --require-ebpf -o "$TMPDIR_TEST/reqebpf.log" \
+	/bin/sh -c 'echo HELLO; read -r line; [ "$line" = "WORLD" ] && exit 42; exit 43' \
+	= \
+	/bin/sh -c 'read -r line; [ "$line" = "HELLO" ] && echo WORLD' \
+	2>"$TMPDIR_TEST/reqebpf.err"
+rc=$?
+set -e
+if [ "$rc" -eq 42 ]; then
+	grep -q 'HELLO' "$TMPDIR_TEST/reqebpf.log" && grep -q 'WORLD' "$TMPDIR_TEST/reqebpf.log" \
+		|| fail "--require-ebpf succeeded but transcript missing HELLO/WORLD"
+	pass "interactive --require-ebpf live kernel tap"
+else
+	grep -q 'eBPF interactive tap required but unavailable' "$TMPDIR_TEST/reqebpf.err" \
+		|| fail "--require-ebpf failed with unexpected stderr: $(cat "$TMPDIR_TEST/reqebpf.err")"
+	pass "interactive --require-ebpf fail-fast when CAP_BPF/BTF unavailable"
+fi
