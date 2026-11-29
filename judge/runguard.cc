@@ -35,13 +35,14 @@
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <sys/param.h>
-#include <sys/select.h>
+#include <sys/epoll.h>
 #include <sys/stat.h>
 #include <sys/time.h>
 #include <sys/times.h>
 #include <sys/resource.h>
 #include <sys/types.h>
 #include <cerrno>
+#include <cstdint>
 #include <fcntl.h>
 #include <csignal>
 #include <cstdlib>
@@ -154,9 +155,8 @@ int use_splice;
 
 pid_t child_pid = -1;
 
-static volatile sig_atomic_t received_SIGCHLD = 0;
-static volatile sig_atomic_t received_signal = -1;
-static volatile sig_atomic_t error_in_signalhandler = 0;
+int received_signal = -1;
+int signal_pipe[2] = {-1, -1};
 
 int child_pipefd[3][2];
 int child_redirfd[3];
@@ -227,25 +227,6 @@ void verbose(const char *format, ...)
 	va_end(ap);
 }
 
-// These functions are called from signal handlers, so they
-// must only call async-signal-safe functions.
-// write() is async-signal-safe, printf and variants are not.
-void verbose_from_signalhandler(const char* msg)
-{
-	if (!be_quiet && be_verbose) {
-		write(STDERR_FILENO, msg, strlen(msg));
-	}
-}
-
-void warning_from_signalhandler(const char* msg)
-{
-	if (!be_quiet) {
-		// Do not include timing here, as it wouldn't be safe from a signalhandler.
-		// TODO: Consider rewriting using clock_gettime in the future.
-		write(STDERR_FILENO, msg, strlen(msg));
-	}
-}
-
 void error(int errnum, const char *format, ...)
 {
 	// Silently ignore errors that happen while handling other errors.
@@ -260,6 +241,7 @@ void error(int errnum, const char *format, ...)
 	 * interfere, we are exiting now anyway.
 	 */
 	sigset_t sigs;
+	sigemptyset(&sigs);
 	sigaddset(&sigs, SIGALRM);
 	sigaddset(&sigs, SIGTERM);
 	sigprocmask(SIG_BLOCK, &sigs, nullptr);
@@ -686,64 +668,215 @@ void cgroup_delete()
 	verbose("deleted cgroup '%s'",cgroupname);
 }
 
-void terminate(int sig)
+static void signal_pipe_handler(int sig)
 {
-	struct sigaction sigact;
-
-	/* Reset signal handlers to default */
-	sigact.sa_handler = SIG_DFL;
-	sigact.sa_flags = 0;
-	if ( sigemptyset(&sigact.sa_mask)!=0 ) {
-		warning_from_signalhandler("could not initialize signal mask");
-	}
-	if ( sigaction(SIGTERM,&sigact,nullptr)!=0 ) {
-		warning_from_signalhandler("could not restore signal handler");
-	}
-	if ( sigaction(SIGALRM,&sigact,nullptr)!=0 ) {
-		warning_from_signalhandler("could not restore signal handler");
-	}
-
-	if ( sig==SIGALRM ) {
-		if (runpipe_pid > 0) {
-			warning_from_signalhandler("sending SIGUSR1 to runpipe");
-			kill(runpipe_pid, SIGUSR1);
-		}
-
-		walllimit_reached |= hard_timelimit;
-		warning_from_signalhandler("timelimit exceeded (hard wall time): aborting command");
-	} else {
-		warning_from_signalhandler("received signal: aborting command");
-	}
-
-	received_signal = sig;
-
-	/* First try to kill graciously, then hard.
-	   Don't report an already exited process as error. */
-	verbose_from_signalhandler("sending SIGTERM");
-	if ( kill(-child_pid,SIGTERM)!=0 && errno!=ESRCH ) {
-		warning_from_signalhandler("error sending SIGTERM to command");
-		error_in_signalhandler = 1;
-		return;
-	}
-
-	/* Prefer nanosleep over sleep because of higher resolution and
-	   it does not interfere with signals. */
-	nanosleep(&killdelay,nullptr);
-
-	verbose_from_signalhandler("sending SIGKILL");
-	if ( kill(-child_pid,SIGKILL)!=0 && errno!=ESRCH ) {
-		warning_from_signalhandler("error sending SIGKILL to command");
-		error_in_signalhandler = 1;
-		return;
-	}
-
-	/* Wait another while to make sure the process is killed by now. */
-	nanosleep(&killdelay,nullptr);
+	int saved_errno = errno;
+	uint8_t s = static_cast<uint8_t>(sig);
+	ssize_t r = write(signal_pipe[PIPE_IN], &s, sizeof(s));
+	(void)r;
+	errno = saved_errno;
 }
 
-static void child_handler(int sig)
+void set_non_blocking(int fd)
 {
-	received_SIGCHLD = 1;
+	int flags = fcntl(fd, F_GETFL, 0);
+	if ( flags == -1 ) error(errno, "fcntl F_GETFL on fd %d", fd);
+	if ( fcntl(fd, F_SETFL, flags | O_NONBLOCK) == -1 ) {
+		error(errno, "fcntl F_SETFL O_NONBLOCK on fd %d", fd);
+	}
+}
+
+void setup_signal_pipe(bool install_term_alrm, bool restart_term_alrm)
+{
+	if ( pipe2(signal_pipe, O_CLOEXEC | O_NONBLOCK) != 0 ) {
+		error(errno, "creating signal pipe");
+	}
+
+	sigset_t emptymask;
+	if ( sigemptyset(&emptymask) != 0 ) error(errno, "creating empty signal mask");
+	if ( sigprocmask(SIG_SETMASK, &emptymask, nullptr) != 0 ) {
+		error(errno, "unmasking signals");
+	}
+
+	struct sigaction sigact{};
+	sigact.sa_handler = signal_pipe_handler;
+	sigact.sa_flags   = SA_RESTART;
+	sigact.sa_mask    = emptymask;
+	if ( sigaction(SIGCHLD, &sigact, nullptr) != 0 ) {
+		error(errno, "installing SIGCHLD handler");
+	}
+
+	if ( install_term_alrm ) {
+		sigact.sa_flags = restart_term_alrm ? SA_RESTART : 0;
+		if ( sigaction(SIGTERM, &sigact, nullptr) != 0 ) {
+			error(errno, "installing SIGTERM handler");
+		}
+		if ( use_walltime && sigaction(SIGALRM, &sigact, nullptr) != 0 ) {
+			error(errno, "installing SIGALRM handler");
+		}
+	}
+}
+
+void kill_process_group(pid_t pgid, int first_sig, bool escalate_sigkill)
+{
+	if ( pgid <= 0 ) return;
+	verbose("sending signal %d to pgid %d", first_sig, pgid);
+	if ( kill(-pgid, first_sig) != 0 && errno != ESRCH ) {
+		error(errno, "error sending signal %d to pgid %d", first_sig, pgid);
+	}
+	if ( escalate_sigkill ) {
+		/* Prefer nanosleep over sleep because of higher resolution and
+		   it does not interfere with signals. */
+		nanosleep(&killdelay, nullptr);
+		verbose("sending SIGKILL to pgid %d", pgid);
+		if ( kill(-pgid, SIGKILL) != 0 && errno != ESRCH ) {
+			error(errno, "error sending SIGKILL to pgid %d", pgid);
+		}
+		nanosleep(&killdelay, nullptr);
+	}
+}
+
+void terminate_child(int sig)
+{
+	if ( sig == SIGALRM ) {
+		if ( runpipe_pid > 0 ) {
+			warning("sending SIGUSR1 to runpipe");
+			kill(runpipe_pid, SIGUSR1);
+		}
+		walllimit_reached |= hard_timelimit;
+		warning("timelimit exceeded (hard wall time): aborting command");
+	} else {
+		warning("received signal: aborting command");
+	}
+	received_signal = sig;
+	kill_process_group(child_pid, SIGTERM, true);
+}
+
+void arm_walltime_timer()
+{
+	if ( !use_walltime ) return;
+	double tmpd = 0.0;
+	struct itimerval itimer{};
+	itimer.it_value.tv_sec  = (int) walltimelimit[1];
+	itimer.it_value.tv_usec = (int)(modf(walltimelimit[1], &tmpd) * 1E6);
+	if ( setitimer(ITIMER_REAL, &itimer, nullptr) != 0 ) {
+		error(errno, "setting timer");
+	}
+	verbose("setting hard wall-time limit to %.3f seconds", walltimelimit[1]);
+}
+
+void disarm_walltime_timer()
+{
+	if ( !use_walltime ) return;
+	/* Disarm timer we set previously so if any of the
+	 * clean-up steps below are slow we are not mistaking
+	 * this for a wall-time timeout. */
+	struct itimerval itimer{};
+	if ( setitimer(ITIMER_REAL, &itimer, nullptr) != 0 ) {
+		error(errno, "disarming timer");
+	}
+}
+
+void setup_sandbox_environment()
+{
+	char str[256];
+	char *ptr;
+	if ( cpuset != nullptr && strlen(cpuset) > 0 ) {
+		int cpu_id = strtol(cpuset, &ptr, 10);
+		/* check if input is only a single integer */
+		if ( *ptr == '\0' ) {
+			/* check if we have enough cores available */
+			int nprocs_conf = get_nprocs_conf();
+			if ( cpu_id < 0 || cpu_id >= nprocs_conf ) {
+				error(0, "processor ID %d given as cpuset, but only %d cores configured",
+				      cpu_id, nprocs_conf);
+			}
+		}
+		strncpy(str, cpuset, 16);
+		str[16] = '\0';
+	} else {
+		str[0] = '\0';
+	}
+
+	/* Make libcgroup ready for use */
+	int ret = cgroup_init();
+	if ( ret != 0 ) {
+		error(0, "libcgroup initialization failed: %s(%d)\n", cgroup_strerror(ret), ret);
+	}
+	/* Define the cgroup name that we will use and make sure it will
+	 * be unique. Note: group names must have slashes!
+	 */
+	snprintf(cgroupname, sizeof(cgroupname), "domjudge/dj_cgroup_%d_%.16s_%d.%06d",
+	         getpid(), str, (int)progstarttime.tv_sec, (int)progstarttime.tv_usec);
+	cgroup_create();
+
+	if ( unshare(CLONE_FILES|CLONE_FS|CLONE_NEWIPC|CLONE_NEWNET|CLONE_NEWNS|CLONE_NEWUTS|CLONE_SYSVSEM) != 0 ) {
+		error(errno, "calling unshare");
+	}
+
+	/* Check if any Linux Out-Of-Memory killer adjustments have to
+	 * be made. The oom_adj or oom_score_adj is inherited by child
+	 * processes, and at least older versions of sshd seemed to set
+	 * it, leading to processes getting a timelimit instead of memory
+	 * exceeded, when running via SSH. */
+	FILE *fp = nullptr;
+	const char *oom_path = nullptr;
+	if ( !fp && (fp = fopen(OOM_PATH_NEW, "r+")) ) oom_path = OOM_PATH_NEW;
+	if ( !fp && (fp = fopen(OOM_PATH_OLD, "r+")) ) oom_path = OOM_PATH_OLD;
+	if ( fp != nullptr ) {
+		int oom_val = 0;
+		if ( fscanf(fp, "%d", &oom_val) != 1 ) error(errno, "cannot read from `%s'", oom_path);
+		if ( oom_val < 0 ) {
+			verbose("resetting `%s' from %d to %d", oom_path, oom_val, OOM_RESET_VALUE);
+			rewind(fp);
+			if ( fprintf(fp, "%d\n", OOM_RESET_VALUE) <= 0 ) {
+				error(errno, "cannot write to `%s'", oom_path);
+			}
+		}
+		if ( fclose(fp) != 0 ) error(errno, "closing file `%s'", oom_path);
+	}
+}
+
+int decode_child_status(int status, bool *hit_sigxfsz)
+{
+	if ( hit_sigxfsz != nullptr ) *hit_sigxfsz = false;
+	if ( WIFEXITED(status) ) {
+		return WEXITSTATUS(status);
+	}
+	if ( WIFSIGNALED(status) ) {
+		int sig = WTERMSIG(status);
+		if ( sig == SIGXCPU ) {
+			cpulimit_reached |= hard_timelimit;
+			warning("timelimit exceeded (hard cpu time)");
+		} else if ( sig == SIGXFSZ ) {
+			if ( hit_sigxfsz != nullptr ) *hit_sigxfsz = true;
+			warning("output limit exceeded (SIGXFSZ)");
+		} else {
+			warning("command terminated with signal %d", sig);
+		}
+		return 128 + sig;
+	}
+	if ( WIFSTOPPED(status) ) {
+		warning("command stopped with signal %d", WSTOPSIG(status));
+		return 128 + WSTOPSIG(status);
+	}
+	error(0, "command exit status unknown: %d", status);
+	return 1;
+}
+
+void finalize_cgroups_and_drop_root(double *cputime)
+{
+	check_remaining_procs();
+	if ( is_cgroup_v2 ) {
+		output_cgroup_stats_v2(cputime);
+	} else {
+		output_cgroup_stats_v1(cputime);
+	}
+	cgroup_kill();
+	cgroup_delete();
+
+	/* Drop root before writing to output file(s). */
+	if ( setuid(getuid()) != 0 ) error(errno, "dropping root privileges");
 }
 
 int userid(char *name)
@@ -781,6 +914,15 @@ long read_optarg_int(const char *desc, long minval, long maxval)
 	}
 
 	return arg;
+}
+
+size_t read_optarg_kb(const char *desc, long minval, size_t overflow_val)
+{
+	size_t val = static_cast<size_t>(read_optarg_int(desc, minval, LONG_MAX));
+	if ( val != (val * 1024) / 1024 ) {
+		return overflow_val;
+	}
+	return val * 1024;
 }
 
 void read_optarg_time(const char *desc, double *times)
@@ -971,83 +1113,111 @@ void setrestrictions()
 	}
 }
 
-void pump_pipes(fd_set* readfds, size_t data_read[], size_t data_passed[])
+void pump_pipe(int i, size_t data_read[], size_t data_passed[])
 {
 	char buf[BUF_SIZE];
 	ssize_t nread, nwritten;
 	size_t to_read, to_write;
 
-	/* Check to see if data is available and pass it on */
-	for(int i=1; i<=2; i++) {
-		if ( child_pipefd[i][PIPE_OUT] != -1 &&
-		     FD_ISSET(child_pipefd[i][PIPE_OUT], readfds) ) {
+	while ( child_pipefd[i][PIPE_OUT] != -1 ) {
+		if ( limit_streamsize && data_passed[i] == streamsize ) {
+			/* Throw away data if we're at the output limit, but
+			   still count how much data we consumed  */
+			nread = read(child_pipefd[i][PIPE_OUT], buf, BUF_SIZE);
+		} else {
+			/* Otherwise copy the output to a file */
+			to_read = BUF_SIZE;
+			if ( limit_streamsize ) {
+				to_read = min(BUF_SIZE, streamsize - data_passed[i]);
+			}
 
-			if (limit_streamsize && data_passed[i] == streamsize) {
-				/* Throw away data if we're at the output limit, but
-				   still count how much data we consumed  */
-				nread = read(child_pipefd[i][PIPE_OUT], buf, BUF_SIZE);
+			if ( use_splice ) {
+				nread = splice(child_pipefd[i][PIPE_OUT], nullptr,
+				               child_redirfd[i], nullptr,
+				               to_read, SPLICE_F_MOVE | SPLICE_F_NONBLOCK);
+
+				if ( nread == -1 && errno == EINTR ) continue;
+				if ( nread == -1 && errno == EINVAL ) {
+					use_splice = 0;
+					verbose("splice failed, switching to read/write");
+					continue;
+				}
+				if ( nread == -1 && errno == EPIPE ) {
+					/* This happens when the child process has
+					   exited and the pipe is closed. */
+					nread = 0;
+					errno = 0;
+				}
 			} else {
-				/* Otherwise copy the output to a file */
-				to_read = BUF_SIZE;
-				if (limit_streamsize) {
-					to_read = min(BUF_SIZE, streamsize-data_passed[i]);
-				}
-
-				if ( use_splice ) {
-					nread = splice(child_pipefd[i][PIPE_OUT], nullptr,
-					               child_redirfd[i], nullptr,
-					               to_read, SPLICE_F_MOVE | SPLICE_F_NONBLOCK);
-
-					if ( nread==-1 && errno==EINVAL ) {
-						use_splice = 0;
-						verbose("splice failed, switching to read/write");
-						/* Setting errno here to repeat the copy. */
-						errno = EAGAIN;
-					}
-					if ( nread==-1 && errno==EPIPE ) {
-						/* This happens when the child process has
-						   exited and the pipe is closed. */
-						nread = 0;
-						errno = 0;
-					}
-				} else {
-					nread = read(child_pipefd[i][PIPE_OUT], buf, to_read);
-					if ( nread>0 ) {
-						to_write = nread;
-						while ( to_write>0 ) {
-							nwritten = write(child_redirfd[i], buf, to_write);
-							if ( nwritten==-1 ) {
-								nread = -1;
-								break;
-							}
-							to_write -= nwritten;
+				nread = read(child_pipefd[i][PIPE_OUT], buf, to_read);
+				if ( nread > 0 ) {
+					to_write = static_cast<size_t>(nread);
+					size_t offset = 0;
+					while ( to_write > 0 ) {
+						nwritten = write(child_redirfd[i], buf + offset, to_write);
+						if ( nwritten == -1 ) {
+							if ( errno == EINTR ) continue;
+							nread = -1;
+							break;
 						}
+						offset += static_cast<size_t>(nwritten);
+						to_write -= static_cast<size_t>(nwritten);
 					}
 				}
+			}
 
-				if ( nread>0 ) data_passed[i] += nread;
+			if ( nread > 0 ) data_passed[i] += static_cast<size_t>(nread);
 
-				/* print message if we're at the streamsize limit */
-				if (limit_streamsize && data_passed[i] == streamsize) {
-					verbose("child fd %i limit reached",i);
-				}
+			/* print message if we're at the streamsize limit */
+			if ( limit_streamsize && data_passed[i] == streamsize ) {
+				verbose("child fd %i limit reached", i);
 			}
-			if ( nread==-1 ) {
-				if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
-				error(errno,"copying data fd %d",i);
-			}
-			if ( nread==0 ) {
-				/* EOF detected: close fd and indicate this with -1 */
-				if ( close(child_pipefd[i][PIPE_OUT])!=0 ) {
-					error(errno,"closing pipe for fd %d",i);
-				}
-				child_pipefd[i][PIPE_OUT] = -1;
-				continue;
-			}
-			data_read[i] += nread;
 		}
+		if ( nread == -1 ) {
+			if ( errno == EINTR ) continue;
+			if ( errno == EAGAIN || errno == EWOULDBLOCK ) return;
+			error(errno, "copying data fd %d", i);
+		}
+		if ( nread == 0 ) {
+			/* EOF detected: close fd and indicate this with -1 */
+			if ( close(child_pipefd[i][PIPE_OUT]) != 0 ) {
+				error(errno, "closing pipe for fd %d", i);
+			}
+			child_pipefd[i][PIPE_OUT] = -1;
+			return;
+		}
+		data_read[i] += static_cast<size_t>(nread);
+	}
+}
+
+void write_solution_meta(int exitcode, double cputime,
+                         bool stdout_trunc, bool stderr_trunc,
+                         size_t stdin_bytes, size_t stdout_bytes, size_t stderr_bytes)
+{
+	output_exit_time(exitcode, cputime);
+
+	/* Check if the output stream was truncated. */
+	if ( limit_streamsize ) {
+		char trunc_str[32];
+		trunc_str[0] = '\0';
+		char *p = trunc_str;
+		if ( stdout_trunc ) {
+			p = stpcpy(p, "stdout");
+		}
+		if ( stderr_trunc ) {
+			if ( p != trunc_str ) p = stpcpy(p, ",");
+			p = stpcpy(p, "stderr");
+		}
+		write_meta("output-truncated", "%s", trunc_str);
 	}
 
+	write_meta("stdin-bytes",  "%zu", stdin_bytes);
+	write_meta("stdout-bytes", "%zu", stdout_bytes);
+	write_meta("stderr-bytes", "%zu", stderr_bytes);
+
+	if ( outputmeta && fclose(metafile) != 0 ) {
+		error(errno, "closing file `%s'", metafilename);
+	}
 }
 
 bool cgroup_is_v2() {
@@ -1078,14 +1248,8 @@ int main(int argc, char **argv)
 	int   ret;
 	regex_t userregex;
 	int   opt;
-	double tmpd;
 	size_t data_read[3];
 	size_t data_passed[3];
-	size_t total_data;
-	char str[256];
-
-	struct itimerval itimer;
-	struct sigaction sigact;
 
 	progname = argv[0];
 
@@ -1154,22 +1318,10 @@ int main(int argc, char **argv)
 			read_optarg_time("cputime",cputimelimit);
 			break;
 		case 'm': /* memsize option */
-			memsize = (rlim_t) read_optarg_int("memory limit",1,LONG_MAX);
-			/* Convert limit from kB to bytes and check for overflow */
-			if ( memsize!=(memsize*1024)/1024 ) {
-				memsize = RLIM_INFINITY;
-			} else {
-				memsize *= 1024;
-			}
+			memsize = (rlim_t) read_optarg_kb("memory limit", 1, (size_t)RLIM_INFINITY);
 			break;
 		case 'f': /* filesize option */
-			filesize = (rlim_t) read_optarg_int("filesize limit",1,LONG_MAX);
-			/* Convert limit from kB to bytes and check for overflow */
-			if ( filesize!=(filesize*1024)/1024 ) {
-				filesize = RLIM_INFINITY;
-			} else {
-				filesize *= 1024;
-			}
+			filesize = (rlim_t) read_optarg_kb("filesize limit", 1, (size_t)RLIM_INFINITY);
 			break;
 		case 'p': /* nproc option */
 			nproc = (rlim_t) read_optarg_int("process limit",1,LONG_MAX);
@@ -1190,13 +1342,7 @@ int main(int argc, char **argv)
 			break;
 		case 's': /* streamsize option */
 			limit_streamsize = 1;
-			streamsize = (size_t) read_optarg_int("streamsize limit",0,LONG_MAX);
-			/* Convert limit from kB to bytes and check for overflow */
-			if ( streamsize!=(streamsize*1024)/1024 ) {
-				streamsize = (size_t) LONG_MAX;
-			} else {
-				streamsize *= 1024;
-			}
+			streamsize = read_optarg_kb("streamsize limit", 0, (size_t)LONG_MAX);
 			break;
 		case 'E': /* environment option */
 			preserve_environment = 1;
@@ -1277,85 +1423,19 @@ int main(int argc, char **argv)
 		if ( pipe(child_pipefd[i])!=0 ) error(errno,"creating pipe for fd %d",i);
 	}
 
-	sigset_t emptymask;
-	if ( sigemptyset(&emptymask)!=0 ) error(errno,"creating empty signal mask");
-
-	/* unmask all signals, except SIGCHLD: detected in pselect() below */
-	sigset_t sigmask = emptymask;
-	if ( sigaddset(&sigmask, SIGCHLD)!=0 ) error(errno,"setting signal mask");
-	if ( sigprocmask(SIG_SETMASK, &sigmask, nullptr)!=0 ) {
-		error(errno,"unmasking signals");
-	}
-
-	/* Construct signal handler for SIGCHLD detection in pselect(). */
-	received_SIGCHLD = 0;
-	sigact.sa_handler = child_handler;
-	sigact.sa_flags   = 0;
-	sigact.sa_mask    = emptymask;
-	if ( sigaction(SIGCHLD,&sigact,nullptr)!=0 ) {
-		error(errno,"installing signal handler");
-	}
-
-	if ( cpuset!=nullptr && strlen(cpuset)>0 ) {
-		int ret = strtol(cpuset, &ptr, 10);
-		/* check if input is only a single integer */
-		if ( *ptr == '\0' ) {
-			/* check if we have enough cores available */
-			int nprocs = get_nprocs_conf();
-			if ( ret < 0 || ret >= nprocs ) {
-				error(0, "processor ID %d given as cpuset, but only %d cores configured",
-				      ret, nprocs);
-			}
-		}
-	}
-
-	/* Make libcgroup ready for use */
-	ret = cgroup_init();
-	if ( ret!=0 ) {
-		error(0,"libcgroup initialization failed: %s(%d)\n", cgroup_strerror(ret), ret);
-	}
-	/* Define the cgroup name that we will use and make sure it will
-	 * be unique. Note: group names must have slashes!
-	 */
-	if ( cpuset!=nullptr && strlen(cpuset)>0 ) {
-		strncpy(str, cpuset, 16);
-	} else {
-		str[0] = 0;
-	}
-	snprintf(cgroupname, 255, "domjudge/dj_cgroup_%d_%.16s_%d.%06d",
-	         getpid(), str, (int)progstarttime.tv_sec, (int)progstarttime.tv_usec);
-
-	cgroup_create();
-
-	if ( unshare(CLONE_FILES|CLONE_FS|CLONE_NEWIPC|CLONE_NEWNET|CLONE_NEWNS|CLONE_NEWUTS|CLONE_SYSVSEM)!=0 ) {
-		error(errno, "calling unshare");
-	}
-
-	/* Check if any Linux Out-Of-Memory killer adjustments have to
-	 * be made. The oom_adj or oom_score_adj is inherited by child
-	 * processes, and at least older versions of sshd seemed to set
-	 * it, leading to processes getting a timelimit instead of memory
-	 * exceeded, when running via SSH. */
-	FILE *fp = nullptr;
-	char *oom_path;
-	if ( !fp && (fp = fopen(OOM_PATH_NEW,"r+")) ) oom_path = strdup(OOM_PATH_NEW);
-	if ( !fp && (fp = fopen(OOM_PATH_OLD,"r+")) ) oom_path = strdup(OOM_PATH_OLD);
-	if ( fp!=nullptr ) {
-		if ( fscanf(fp,"%d",&ret)!=1 ) error(errno,"cannot read from `%s'",oom_path);
-		if ( ret<0 ) {
-			verbose("resetting `%s' from %d to %d",oom_path,ret,OOM_RESET_VALUE);
-			rewind(fp);
-			if ( fprintf(fp,"%d\n",OOM_RESET_VALUE)<=0 ) {
-				error(errno,"cannot write to `%s'",oom_path);
-			}
-		}
-		if ( fclose(fp)!=0 ) error(errno,"closing file `%s'",oom_path);
-	}
+	setup_signal_pipe(true, true);
+	setup_sandbox_environment();
 
 	switch ( child_pid = fork() ) {
 	case -1: /* error */
 		error(errno,"cannot fork");
 	case  0: /* run controlled command */
+		signal(SIGCHLD, SIG_DFL);
+		signal(SIGTERM, SIG_DFL);
+		signal(SIGALRM, SIG_DFL);
+		close(signal_pipe[PIPE_OUT]);
+		close(signal_pipe[PIPE_IN]);
+
 		/* Apply all restrictions for child process. */
 		setrestrictions();
 		verbose("setrestrictions() done");
@@ -1405,6 +1485,7 @@ int main(int argc, char **argv)
 			if ( close(child_pipefd[i][PIPE_IN])!=0 ) {
 				error(errno,"closing pipe for fd %i",i);
 			}
+			set_non_blocking(child_pipefd[i][PIPE_OUT]);
 		}
 
 		/* Redirect child stdout/stderr to file */
@@ -1427,101 +1508,95 @@ int main(int argc, char **argv)
 		}
 		verbose("redirection done in parent");
 
-		if ( sigemptyset(&emptymask)!=0 ) error(errno,"creating empty signal mask");
-
-		/* Construct one-time signal handler to terminate() for TERM
-		   and ALRM signals. */
-		sigset_t sigmask = emptymask;
-		if ( sigaddset(&sigmask,SIGALRM)!=0 ||
-		     sigaddset(&sigmask,SIGTERM)!=0 ) error(errno,"setting signal mask");
-
-		sigact.sa_handler = terminate;
-		sigact.sa_flags   = SA_RESETHAND | SA_RESTART;
-		sigact.sa_mask    = sigmask;
-
-		/* Kill child command when we receive SIGTERM */
-		if ( sigaction(SIGTERM,&sigact,nullptr)!=0 ) {
-			error(errno,"installing signal handler");
-		}
-
-		if ( use_walltime ) {
-			/* Kill child when we receive SIGALRM */
-			if ( sigaction(SIGALRM,&sigact,nullptr)!=0 ) {
-				error(errno,"installing signal handler");
-			}
-
-			/* Trigger SIGALRM via setitimer:  */
-			itimer.it_interval.tv_sec  = 0;
-			itimer.it_interval.tv_usec = 0;
-			itimer.it_value.tv_sec  = (int) walltimelimit[1];
-			itimer.it_value.tv_usec = (int)(modf(walltimelimit[1],&tmpd) * 1E6);
-
-			if ( setitimer(ITIMER_REAL,&itimer,nullptr)!=0 ) {
-				error(errno,"setting timer");
-			}
-			verbose("setting hard wall-time limit to %.3f seconds",walltimelimit[1]);
-		}
-
+		arm_walltime_timer();
 		if ( times(&startticks)==(clock_t) -1 ) {
 			error(errno,"getting start clock ticks");
+		}
+
+		int epoll_fd = epoll_create1(EPOLL_CLOEXEC);
+		if ( epoll_fd < 0 ) error(errno, "creating epoll");
+
+		auto epoll_add = [&](int fd) {
+			struct epoll_event ev{};
+			ev.events = EPOLLIN;
+			ev.data.fd = fd;
+			if ( epoll_ctl(epoll_fd, EPOLL_CTL_ADD, fd, &ev) != 0 ) {
+				error(errno, "adding fd %d to epoll", fd);
+			}
+		};
+		epoll_add(signal_pipe[PIPE_OUT]);
+		for (int i = 1; i <= 2; i++) {
+			epoll_add(child_pipefd[i][PIPE_OUT]);
 		}
 
 		/* Wait for child data or exit.
 		   Initialize status here to quelch clang++ warning about
 		   uninitialized value; it is set by the wait() call. */
 		int status = 0;
+		bool child_exited = false;
+		bool terminated = false;
 		/* We start using splice() to copy data from child to parent
 		   I/O file descriptors. If that fails (not all I/O
 		   source - dest combinations support it), then we revert to
 		   using read()/write(). */
 		use_splice = 1;
-		fd_set readfds;
-		while ( 1 ) {
+		const int MAX_EVENTS = 8;
+		struct epoll_event events[MAX_EVENTS];
+		while ( !child_exited ) {
+			int num_events = epoll_wait(epoll_fd, events, MAX_EVENTS, -1);
+			if ( num_events == -1 ) {
+				if ( errno == EINTR ) continue;
+				error(errno,"waiting for child data");
+			}
 
-			FD_ZERO(&readfds);
-			int nfds = -1;
-			for(int i=1; i<=2; i++) {
-				if ( child_pipefd[i][PIPE_OUT]>=0 ) {
-					FD_SET(child_pipefd[i][PIPE_OUT],&readfds);
-					nfds = max(nfds,child_pipefd[i][PIPE_OUT]);
+			for (int e = 0; e < num_events; e++) {
+				int fd = events[e].data.fd;
+				if ( fd == signal_pipe[PIPE_OUT] ) {
+					uint8_t sigbuf[32];
+					ssize_t n;
+					while ( (n = read(signal_pipe[PIPE_OUT], sigbuf, sizeof(sigbuf))) > 0 ) {
+						for (ssize_t k = 0; k < n; k++) {
+							int sig = sigbuf[k];
+							if ( (sig == SIGALRM || sig == SIGTERM) && !terminated ) {
+								terminated = true;
+								terminate_child(sig);
+							}
+						}
+					}
+					if ( n == -1 && errno != EAGAIN && errno != EWOULDBLOCK ) {
+						error(errno, "reading signal pipe");
+					}
+					pid_t pid;
+					while ( (pid = waitpid(-1, &status, WNOHANG)) > 0 ) {
+						if ( pid == child_pid ) {
+							child_exited = true;
+							break;
+						}
+					}
+					if ( pid == -1 && errno != ECHILD ) {
+						error(errno, "waiting on child");
+					}
+					if ( child_exited ) break;
+				} else {
+					for (int i = 1; i <= 2; i++) {
+						if ( fd == child_pipefd[i][PIPE_OUT] ) {
+							pump_pipe(i, data_read, data_passed);
+							break;
+						}
+					}
 				}
 			}
-
-			int r = pselect(nfds+1, &readfds, nullptr, NULL, NULL, &emptymask);
-			if ( r==-1 && errno!=EINTR ) error(errno,"waiting for child data");
-			if (error_in_signalhandler) {
-				error(errno, "error in signal handler, exiting");
-			}
-
-			if ( received_SIGCHLD || received_signal == SIGALRM ) {
-				pid_t pid;
-				if ( (pid = wait(&status))<0 ) error(errno,"waiting on child");
-				if ( pid==child_pid ) break;
-			}
-
-			pump_pipes(&readfds, data_read, data_passed);
 		}
 
-		/* Reset pipe filedescriptors to use blocking I/O. */
-		FD_ZERO(&readfds);
-		for(int i=1; i<=2; i++) {
-			if ( child_pipefd[i][PIPE_OUT]>=0 ) {
-				FD_SET(child_pipefd[i][PIPE_OUT],&readfds);
-				int r = fcntl(child_pipefd[i][PIPE_OUT], F_GETFL);
-				if (r == -1) {
-					error(errno, "fcntl, getting flags");
-				}
-				r = fcntl(child_pipefd[i][PIPE_OUT], F_SETFL, r ^ O_NONBLOCK);
-				if (r == -1) {
-					error(errno, "fcntl, setting flags");
-				}
+		for (int i = 1; i <= 2; i++) {
+			if ( child_pipefd[i][PIPE_OUT] >= 0 ) {
+				pump_pipe(i, data_read, data_passed);
 			}
 		}
 
-		do {
-			total_data = data_passed[1] + data_passed[2];
-			pump_pipes(&readfds, data_read, data_passed);
-		} while ( data_passed[1] + data_passed[2] > total_data );
+		close(epoll_fd);
+		close(signal_pipe[PIPE_OUT]);
+		close(signal_pipe[PIPE_IN]);
 
 		/* Close the output files */
 		for(int i=1; i<=2; i++) {
@@ -1535,80 +1610,18 @@ int main(int argc, char **argv)
 
 		if ( gettimeofday(&endtime,nullptr) ) error(errno,"getting time");
 
-		/* Test whether command has finished abnormally */
-		int exitcode = 0;
-		if ( ! WIFEXITED(status) ) {
-			if ( WIFSIGNALED(status) ) {
-				if ( WTERMSIG(status)==SIGXCPU ) {
-					cpulimit_reached |= hard_timelimit;
-					warning("timelimit exceeded (hard cpu time)");
-				} else {
-					warning("command terminated with signal %d",WTERMSIG(status));
-				}
-				exitcode = 128+WTERMSIG(status);
-			} else
-			if ( WIFSTOPPED(status) ) {
-				warning("command stopped with signal %d",WSTOPSIG(status));
-				exitcode = 128+WSTOPSIG(status);
-			} else {
-				error(0,"command exit status unknown: %d",status);
-			}
-		} else {
-			exitcode = WEXITSTATUS(status);
-		}
+		int exitcode = decode_child_status(status, nullptr);
 		verbose("child exited with exit code %d", exitcode);
 
-		if ( use_walltime ) {
-			/* Disarm timer we set previously so if any of the
-			 * clean-up steps below are slow we are not mistaking
-			 * this for a wall-time timeout. */
-			itimer.it_interval.tv_sec  = 0;
-			itimer.it_interval.tv_usec = 0;
-			itimer.it_value.tv_sec  = 0;
-			itimer.it_value.tv_usec = 0;
-
-			if ( setitimer(ITIMER_REAL,&itimer,nullptr)!=0 ) {
-				error(errno,"disarming timer");
-			}
-		}
-
-		check_remaining_procs();
+		disarm_walltime_timer();
 
 		double cputime = -1;
-		if (is_cgroup_v2) {
-			output_cgroup_stats_v2(&cputime);
-		} else {
-			output_cgroup_stats_v1(&cputime);
-		}
-		cgroup_kill();
-		cgroup_delete();
+		finalize_cgroups_and_drop_root(&cputime);
 
-		/* Drop root before writing to output file(s). */
-		if ( setuid(getuid())!=0 ) error(errno,"dropping root privileges");
-
-		output_exit_time(exitcode, cputime);
-
-		/* Check if the output stream was truncated. */
-		if ( limit_streamsize ) {
-			str[0] = 0;
-			ptr = str;
-			if ( data_passed[1]<data_read[1] ) {
-				ptr = stpcpy(ptr,"stdout");
-			}
-			if ( data_passed[2]<data_read[2] ) {
-				if ( ptr!=str ) ptr = stpcpy(ptr,",");
-				ptr = stpcpy(ptr,"stderr");
-			}
-			write_meta("output-truncated","%s",str);
-		}
-
-		write_meta("stdin-bytes", "%zu",data_read[0]);
-		write_meta("stdout-bytes","%zu",data_read[1]);
-		write_meta("stderr-bytes","%zu",data_read[2]);
-
-		if ( outputmeta && fclose(metafile)!=0 ) {
-			error(errno,"closing file `%s'",metafilename);
-		}
+		write_solution_meta(exitcode, cputime,
+		                    data_passed[1] < data_read[1],
+		                    data_passed[2] < data_read[2],
+		                    data_read[0], data_read[1], data_read[2]);
 
 		/* Return the exitstatus of the command */
 		return exitcode;
