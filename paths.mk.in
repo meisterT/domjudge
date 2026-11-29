@@ -47,6 +47,12 @@ DOC_BUILD_ENABLED = @DOC_BUILD_ENABLED@
 # libcgroup
 LIBCGROUP = @LIBCGROUP@
 
+# libbpf / eBPF
+LIBBPF     = @LIBBPF@
+CLANG      = @CLANG@
+BPF_ARCH   = @BPF_ARCH@
+BPF_CFLAGS = @BPF_CFLAGS@
+
 # User:group file ownership of password files
 DOMJUDGE_USER   = @DOMJUDGE_USER@
 WEBSERVER_GROUP = @WEBSERVER_GROUP@

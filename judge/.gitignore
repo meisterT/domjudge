@@ -3,6 +3,8 @@
 /judgedaemon
 /runguard
 /runpipe
+/runguard_ebpf.bpf.o
+/runguard_ebpf.bpf.h
 /evict
 /create-cgroups.service
 /domjudge-judgedaemon@.service

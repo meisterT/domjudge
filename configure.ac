@@ -156,6 +156,31 @@ if test "x$JUDGEHOST_BUILD_ENABLED" = xyes; then
 
 	# Check for using Linux cgroups for memory control
 	AC_CHECK_LIB(cgroup, cgroup_init, AC_SUBST(LIBCGROUP,[-lcgroup]), AC_MSG_ERROR([Linux cgroup library not found.]))
+
+	# Require clang (with BPF target) and libbpf for eBPF interactive pipe tapping
+	AC_CHECK_PROGS([CLANG], [clang])
+	if test "x$CLANG" = x; then
+		AC_MSG_ERROR([clang is required to build judgehost eBPF programs.])
+	fi
+	AC_CHECK_HEADERS([bpf/libbpf.h bpf/bpf.h], [],
+		[AC_MSG_ERROR([libbpf development headers not found (install libbpf-dev).])])
+	BPF_ARCH=$(uname -m | sed 's/x86_64/x86/;s/aarch64/arm64/;s/arm.*/arm/;s/riscv64/riscv/;s/powerpc.*/powerpc/;s/s390.*/s390/')
+	BPF_CFLAGS="-target bpf -O2 -g -Wall -D__TARGET_ARCH_${BPF_ARCH}"
+	if test -d "/usr/include/$(uname -m)-linux-gnu"; then
+		BPF_CFLAGS="$BPF_CFLAGS -I/usr/include/$(uname -m)-linux-gnu"
+	fi
+	AC_SUBST(BPF_ARCH)
+	AC_SUBST(BPF_CFLAGS)
+	AC_MSG_CHECKING([whether $CLANG supports -target bpf with libbpf headers])
+	if printf '#include <linux/bpf.h>\n#include <bpf/bpf_helpers.h>\n#include <bpf/bpf_core_read.h>\nint dummy(void) { return 0; }\n' | "$CLANG" $BPF_CFLAGS -c -x c - -o /dev/null 2>/dev/null; then
+		AC_MSG_RESULT([yes])
+	else
+		AC_MSG_RESULT([no])
+		AC_MSG_ERROR([$CLANG cannot compile BPF programs with libbpf headers (install clang and libbpf-dev).])
+	fi
+	AC_CHECK_LIB([bpf], [bpf_object__open_mem],
+		[AC_SUBST(LIBBPF, [-lbpf])],
+		[AC_MSG_ERROR([libbpf library not found (install libbpf-dev).])])
 fi
 # }}}
 
