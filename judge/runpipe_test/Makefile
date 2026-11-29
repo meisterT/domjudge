@@ -12,7 +12,16 @@ TESTCASES_OUTPUTS = $(TESTCASES:=/output.txt) $(TESTCASES:=/stderr.txt)
 
 TESTCASES_TARGETS = $(TESTCASES:%=testcase/%)
 
-test: $(TESTCASES_TARGETS)
+test: test_interaction_log_run $(TESTCASES_TARGETS)
+
+test_interaction_log: test_interaction_log.cc ../interaction_log.h
+	$(CXX) $(CXXFLAGS) -I.. -o $@ $<
+
+test_interaction_log_run: test_interaction_log
+	@printf "========================\n"
+	@printf "\033[32;1mRunning InteractionLog unit tests\033[0m\n"
+	@printf "========================\n"
+	./test_interaction_log
 
 testcase/%: TESTCASE = $*
 testcase/%: %/judge %/solution
@@ -36,4 +45,6 @@ test/%:
 	$(CC) $(CFLAGS) -o $@ $<
 
 clean-l:
-	-rm -f $(TESTCASES_JUDGE) $(TESTCASES_SOLUTION) $(TESTCASES_OUTPUTS)
+	-rm -f test_interaction_log $(TESTCASES_JUDGE) $(TESTCASES_SOLUTION) $(TESTCASES_OUTPUTS)
+
+.PHONY: test test_interaction_log_run
