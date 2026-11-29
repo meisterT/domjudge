@@ -127,10 +127,9 @@ test_redir_stdout() {
 	actual=$(wc -c < "$LOG1")
 	[ $actual -eq 0 ] || fail "stdout should be empty, but contains ${actual}B"
 
-	# This will fail because of the timeout.
+	# This will fail because of the output limit (SIGXFSZ via RLIMIT_FSIZE).
 	exec_check_fail sudo $RUNGUARD $RUNGUARD_OPTIONS -t 1 -s 23 -o "$stdout" yes DOMjudge
-	expect_stderr "timelimit exceeded"
-	expect_stderr "hard wall time"
+	expect_stderr "output limit exceeded"
 
 	# Verify that stdout is empty.
 	actual=$(wc -c < "$LOG1")
@@ -149,10 +148,9 @@ test_redir_stderr() {
 	stderr=$(mktemp -p "$judgehost_tmpdir")
 	chmod go+rwx "$stderr"
 
-	# This will fail because of the timeout.
+	# This will fail because of the output limit (SIGXFSZ via RLIMIT_FSIZE).
 	exec_check_fail sudo $RUNGUARD $RUNGUARD_OPTIONS -t 1 -s 11 -e "$stderr" ./fill-stderr.sh
-	expect_stderr "timelimit exceeded"
-	expect_stderr "hard wall time"
+	expect_stderr "output limit exceeded"
 
 	# Verify that actual stderr does not contain DOMjudge.
 	grep -q "DOMjudge" "$LOG2" && fail "did find unexpected 'DOMjudge' in stderr"

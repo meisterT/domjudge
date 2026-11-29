@@ -160,6 +160,8 @@ int signal_pipe[2] = {-1, -1};
 
 int child_pipefd[3][2];
 int child_redirfd[3];
+bool use_direct_fd[3] = {false, false, false};
+off_t direct_fd_start_size[3] = {0, 0, 0};
 
 struct timeval progstarttime, starttime, endtime;
 struct tms startticks, endticks;
@@ -1020,9 +1022,16 @@ void setrestrictions()
 	lim.rlim_cur = lim.rlim_max = RLIM_INFINITY;
 	setlim(STACK);
 
-	if ( filesize!=RLIM_INFINITY ) {
-		verbose("setting filesize limit to %lu bytes",filesize);
-		lim.rlim_cur = lim.rlim_max = filesize;
+	rlim_t effective_filesize = filesize;
+	if ( limit_streamsize && (use_direct_fd[STDOUT_FILENO] || use_direct_fd[STDERR_FILENO]) ) {
+		rlim_t sl = (rlim_t)streamsize;
+		if ( effective_filesize == RLIM_INFINITY || sl < effective_filesize ) {
+			effective_filesize = sl;
+		}
+	}
+	if ( effective_filesize != RLIM_INFINITY ) {
+		verbose("setting filesize limit to %lu bytes", (unsigned long)effective_filesize);
+		lim.rlim_cur = lim.rlim_max = effective_filesize;
 		setlim(FSIZE);
 	}
 
@@ -1243,6 +1252,46 @@ bool cgroup_is_v2() {
 	return ret;
 }
 
+void setup_direct_or_pipe_stream(int fd, bool redir, const char *filename, bool allow_pipe)
+{
+	child_pipefd[fd][PIPE_OUT] = child_pipefd[fd][PIPE_IN] = -1;
+	child_redirfd[fd] = fd;
+	use_direct_fd[fd] = false;
+	direct_fd_start_size[fd] = 0;
+
+	if ( redir ) {
+		child_redirfd[fd] = open(filename, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC,
+		                         S_IRUSR | S_IWUSR);
+		if ( child_redirfd[fd] < 0 ) error(errno, "opening file '%s'", filename);
+		use_direct_fd[fd] = true;
+		return;
+	}
+
+	struct stat st;
+	if ( fstat(fd, &st) == 0 && S_ISREG(st.st_mode) ) {
+		use_direct_fd[fd] = true;
+		direct_fd_start_size[fd] = st.st_size;
+	} else if ( allow_pipe ) {
+		if ( pipe(child_pipefd[fd]) != 0 ) error(errno, "creating pipe for fd %d", fd);
+	}
+}
+
+size_t collect_direct_stream_bytes(int fd)
+{
+	size_t written = 0;
+	if ( use_direct_fd[fd] ) {
+		struct stat st;
+		if ( fstat(child_redirfd[fd], &st) == 0 && st.st_size > direct_fd_start_size[fd] ) {
+			written = static_cast<size_t>(st.st_size - direct_fd_start_size[fd]);
+		}
+		if ( child_redirfd[fd] != fd ) {
+			if ( close(child_redirfd[fd]) != 0 ) error(errno, "closing output fd %d", fd);
+			child_redirfd[fd] = -1;
+		}
+	}
+	return written;
+}
+
 int main(int argc, char **argv)
 {
 	int   ret;
@@ -1418,10 +1467,10 @@ int main(int argc, char **argv)
 		if ( ptr==nullptr || runuid<=0 ) error(0,"illegal user specified: %d",runuid);
 	}
 
-	/* Setup pipes connecting to child stdout/err streams (ignore stdin). */
-	for(int i=1; i<=2; i++) {
-		if ( pipe(child_pipefd[i])!=0 ) error(errno,"creating pipe for fd %d",i);
-	}
+	/* Connect regular-file stdout/stderr directly (enforcing --streamsize via
+	   RLIMIT_FSIZE); fall back to pipes only for non-regular fds. */
+	setup_direct_or_pipe_stream(STDOUT_FILENO, redir_stdout != 0, stdoutfilename, true);
+	setup_direct_or_pipe_stream(STDERR_FILENO, redir_stderr != 0, stderrfilename, true);
 
 	setup_signal_pipe(true, true);
 	setup_sandbox_environment();
@@ -1444,12 +1493,19 @@ int main(int argc, char **argv)
 		 * unneeded fd's. Do this after setting restrictions to let
 		 * any messages not go to command stderr pipe. */
 		for(int i=1; i<=2; i++) {
-			if ( dup2(child_pipefd[i][PIPE_IN],i)<0 ) {
-				error(errno,"redirecting child fd %d",i);
-			}
-			if ( close(child_pipefd[i][PIPE_IN] )!=0 ||
-			     close(child_pipefd[i][PIPE_OUT])!=0 ) {
-				error(errno,"closing pipe for fd %d",i);
+			if ( use_direct_fd[i] ) {
+				if ( child_redirfd[i] != i ) {
+					if ( dup2(child_redirfd[i], i) < 0 ) error(errno, "redirecting child fd %d", i);
+					if ( close(child_redirfd[i]) != 0 ) error(errno, "closing redirected fd %d", i);
+				}
+			} else {
+				if ( dup2(child_pipefd[i][PIPE_IN],i)<0 ) {
+					error(errno,"redirecting child fd %d",i);
+				}
+				if ( close(child_pipefd[i][PIPE_IN] )!=0 ||
+				     close(child_pipefd[i][PIPE_OUT])!=0 ) {
+					error(errno,"closing pipe for fd %d",i);
+				}
 			}
 		}
 		verbose("pipes closed in child");
@@ -1481,29 +1537,15 @@ int main(int argc, char **argv)
 		if ( gettimeofday(&starttime,nullptr) ) error(errno,"getting time");
 
 		/* Close unused file descriptors */
-		for(int i=1; i<=2; i++) {
-			if ( close(child_pipefd[i][PIPE_IN])!=0 ) {
-				error(errno,"closing pipe for fd %i",i);
-			}
-			set_non_blocking(child_pipefd[i][PIPE_OUT]);
-		}
-
-		/* Redirect child stdout/stderr to file */
-		for(int i=1; i<=2; i++) {
-			child_redirfd[i] = i; /* Default: no redirects */
-			data_read[i] = data_passed[i] = 0; /* Reset data counters */
-		}
 		data_read[0] = 0;
-		if ( redir_stdout ) {
-			child_redirfd[STDOUT_FILENO] = creat(stdoutfilename, S_IRUSR | S_IWUSR);
-			if ( child_redirfd[STDOUT_FILENO]<0 ) {
-				error(errno,"opening file '%s'",stdoutfilename);
-			}
-		}
-		if ( redir_stderr ) {
-			child_redirfd[STDERR_FILENO] = creat(stderrfilename, S_IRUSR | S_IWUSR);
-			if ( child_redirfd[STDERR_FILENO]<0 ) {
-				error(errno,"opening file '%s'",stderrfilename);
+		for(int i=1; i<=2; i++) {
+			data_read[i] = data_passed[i] = 0; /* Reset data counters */
+			if ( !use_direct_fd[i] ) {
+				if ( close(child_pipefd[i][PIPE_IN])!=0 ) {
+					error(errno,"closing pipe for fd %i",i);
+				}
+				child_pipefd[i][PIPE_IN] = -1;
+				set_non_blocking(child_pipefd[i][PIPE_OUT]);
 			}
 		}
 		verbose("redirection done in parent");
@@ -1526,7 +1568,9 @@ int main(int argc, char **argv)
 		};
 		epoll_add(signal_pipe[PIPE_OUT]);
 		for (int i = 1; i <= 2; i++) {
-			epoll_add(child_pipefd[i][PIPE_OUT]);
+			if ( !use_direct_fd[i] ) {
+				epoll_add(child_pipefd[i][PIPE_OUT]);
+			}
 		}
 
 		/* Wait for child data or exit.
@@ -1600,8 +1644,9 @@ int main(int argc, char **argv)
 
 		/* Close the output files */
 		for(int i=1; i<=2; i++) {
-			ret = close(child_redirfd[i]);
-			if( ret!=0 ) error(errno,"closing output fd %d", i);
+			if ( use_direct_fd[i] ) {
+				data_read[i] = data_passed[i] = collect_direct_stream_bytes(i);
+			}
 		}
 
 		if ( times(&endticks)==(clock_t) -1 ) {
@@ -1610,7 +1655,8 @@ int main(int argc, char **argv)
 
 		if ( gettimeofday(&endtime,nullptr) ) error(errno,"getting time");
 
-		int exitcode = decode_child_status(status, nullptr);
+		bool hit_sigxfsz = false;
+		int exitcode = decode_child_status(status, &hit_sigxfsz);
 		verbose("child exited with exit code %d", exitcode);
 
 		disarm_walltime_timer();
@@ -1618,9 +1664,11 @@ int main(int argc, char **argv)
 		double cputime = -1;
 		finalize_cgroups_and_drop_root(&cputime);
 
-		write_solution_meta(exitcode, cputime,
-		                    data_passed[1] < data_read[1],
-		                    data_passed[2] < data_read[2],
+		bool stdout_trunc = (data_passed[1] < data_read[1]) ||
+		                    (use_direct_fd[1] && hit_sigxfsz && data_read[1] >= streamsize);
+		bool stderr_trunc = (data_passed[2] < data_read[2]) ||
+		                    (use_direct_fd[2] && hit_sigxfsz && data_read[2] >= streamsize);
+		write_solution_meta(exitcode, cputime, stdout_trunc, stderr_trunc,
 		                    data_read[0], data_read[1], data_read[2]);
 
 		/* Return the exitstatus of the command */

@@ -311,16 +311,16 @@ if grep '^time-result: .*timelimit' program.meta >/dev/null 2>&1 ; then
 	echo "$resourceinfo" >>system.out
 	cleanexit ${E_TIMELIMIT:-1}
 fi
-if [ "$program_exit" != "0" ]; then
-	echo "Non-zero exitcode $program_exit" >>system.out
-	echo "$resourceinfo" >>system.out
-	cleanexit ${E_RUN_ERROR:-1}
-fi
-
 if grep -E '^output-truncated: ([a-z]+,)*stdout(,[a-z]+)*' program.meta >/dev/null 2>&1 ; then
 	echo "Output limit exceeded: $program_stdout > $((FILELIMIT*1024))" >>system.out
 	echo "$resourceinfo" >>system.out
 	cleanexit ${E_OUTPUT_LIMIT:-1}
+fi
+
+if [ "$program_exit" != "0" ]; then
+	echo "Non-zero exitcode $program_exit" >>system.out
+	echo "$resourceinfo" >>system.out
+	cleanexit ${E_RUN_ERROR:-1}
 fi
 
 if [ $exitcode -eq 42 ]; then
