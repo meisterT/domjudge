@@ -16,25 +16,28 @@ LOGLEVEL=$LOG_DEBUG
 
 logmsg ()
 {
-	local msglevel stamp msg
+	local msglevel stamp
 
 	msglevel="$1"; shift
-	msec=`date '+%N'`
-	stamp="[`date '+%b %d %T'`.`printf "%.3s" $msec`] ${PROGNAME}[$$]:"
-# Expand backslash escape sequences using printf, since support for
-# echo with(out) option -e is unreliable. First use echo to put spaces
-# between arguments.
-	msg=`printf '%b' "$(echo "$@")"`
 
+	if [ "$msglevel" -gt "${VERBOSE:-$LOG_ERR}" ] && \
+	   { [ "$msglevel" -gt "${LOGLEVEL:-$LOG_DEBUG}" ] || { [ -z "${LOGFILE:-}" ] && [ -z "${SYSLOG:-}" ]; }; }; then
+		return 0
+	fi
+
+	stamp="[$(date '+%b %d %T.%3N')] ${PROGNAME}[$$]:"
+
+	# Expand backslash escape sequences using printf, since support for
+	# echo with(out) option -e is unreliable.
 	if [ "$msglevel" -le "${VERBOSE:-$LOG_ERR}" ]; then
-		echo "$stamp $msg" >&2
+		printf '%s %b\n' "$stamp" "$*" >&2
 	fi
 	if [ "$msglevel" -le "${LOGLEVEL:-$LOG_DEBUG}" ]; then
-		if [ "$LOGFILE" ]; then
-			echo "$stamp $msg" >>$LOGFILE
+		if [ -n "${LOGFILE:-}" ]; then
+			printf '%s %b\n' "$stamp" "$*" >>"$LOGFILE"
 		fi
-		if [ "$SYSLOG" ]; then
-			logger -i -t "$PROGNAME" -p "${SYSLOG#LOG_}.$msglevel" "$msg" >/dev/null 2>&1
+		if [ -n "${SYSLOG:-}" ]; then
+			logger -i -t "$PROGNAME" -p "${SYSLOG#LOG_}.$msglevel" "$(printf '%b' "$*")" >/dev/null 2>&1
 		fi
 	fi
 }
