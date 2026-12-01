@@ -691,6 +691,26 @@ void cgroup_delete()
 	verbose("deleted cgroup '%s'",cgroupname);
 }
 
+/* Wait up to max_ms for child_pid to exit without reaping it (so main() can
+   still collect its status and rusage via wait()). Async-signal-safe. */
+static bool wait_for_child_exit(int max_ms)
+{
+	const struct timespec poll_interval = { 0, 1000000L }; /* 1 ms */
+	for (int elapsed = 0; elapsed < max_ms; elapsed++) {
+		siginfo_t si;
+		si.si_pid = 0;
+		if ( waitid(P_PID, child_pid, &si, WEXITED | WNOHANG | WNOWAIT)==0 ) {
+			if ( si.si_pid==child_pid ) {
+				return true;
+			}
+		} else if ( errno==ECHILD ) {
+			return true;
+		}
+		nanosleep(&poll_interval, nullptr);
+	}
+	return false;
+}
+
 void terminate(int sig)
 {
 	struct sigaction sigact;
@@ -731,9 +751,8 @@ void terminate(int sig)
 		return;
 	}
 
-	/* Prefer nanosleep over sleep because of higher resolution and
-	   it does not interfere with signals. */
-	nanosleep(&killdelay,nullptr);
+	/* Wait briefly for graceful exit before escalating to SIGKILL. */
+	wait_for_child_exit(100);
 
 	verbose_from_signalhandler("sending SIGKILL");
 	if ( kill(-child_pid,SIGKILL)!=0 && errno!=ESRCH ) {
@@ -742,8 +761,9 @@ void terminate(int sig)
 		return;
 	}
 
-	/* Wait another while to make sure the process is killed by now. */
-	nanosleep(&killdelay,nullptr);
+	/* Wait briefly until the child has terminated (cgroup_kill() in main()
+	   will clean up any remaining processes in the cgroup). */
+	wait_for_child_exit(100);
 }
 
 static void child_handler(int sig)
