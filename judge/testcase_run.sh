@@ -98,16 +98,23 @@ done
 shift $((OPTIND-1))
 [ "$1" = "--" ] && shift
 
+if [ -r /proc/sys/kernel/hostname ]; then
+	read -r HOSTNAME_SHORT < /proc/sys/kernel/hostname
+else
+	HOSTNAME_SHORT="$(hostname)"
+fi
+HOSTNAME_SHORT="${HOSTNAME_SHORT%%.*}"
+
 if [ -n "$CPUSET" ]; then
 	CPUSET_OPT="-P $CPUSET"
-	LOGFILE="$DJ_LOGDIR/judge.$(hostname | cut -d . -f 1)-$CPUSET.log"
+	LOGFILE="$DJ_LOGDIR/judge.${HOSTNAME_SHORT}-$CPUSET.log"
 else
-	LOGFILE="$DJ_LOGDIR/judge.$(hostname | cut -d . -f 1).log"
+	LOGFILE="$DJ_LOGDIR/judge.${HOSTNAME_SHORT}.log"
 fi
 
 # Logging:
 LOGLEVEL=$LOG_DEBUG
-PROGNAME="$(basename "$0")"
+PROGNAME="${0##*/}"
 
 # Check for judge backend debugging:
 if [ "$DEBUG" ]; then
@@ -155,10 +162,11 @@ if [ ! -x "$COMPARE_SCRIPT" ] && [ $COMBINED_RUN_COMPARE -eq 0 ]; then
 	error "compare script not found or not executable: $COMPARE_SCRIPT"
 fi
 
-cd "$WORKDIR"
+cd -P "$WORKDIR"
 
 # Get the last two directory entries of $PWD
-PREFIX="/$(basename $(realpath "$PWD/.."))/$(basename "$PWD")"
+PARENT_DIR="${PWD%/*}"
+PREFIX="/${PARENT_DIR##*/}/${PWD##*/}"
 
 # Make testing/execute dir accessible for RUNUSER:
 chmod a+x "$WORKDIR" "$WORKDIR/execdir"
