@@ -26,7 +26,9 @@ cleanup ()
 {
 	# Remove some copied files to save disk space
 	if [ "$WORKDIR" ]; then
-		rm -f "$WORKDIR/../../dj-bin/runpipe" 2> /dev/null || true
+		if [ -e "$WORKDIR/../../dj-bin/runpipe" ]; then
+			rm -f "$WORKDIR/../../dj-bin/runpipe" 2> /dev/null || true
+		fi
 
 		# Replace testdata by symlinks to reduce disk usage
 		if [ -f "$WORKDIR/testdata.in" ]; then
@@ -185,11 +187,19 @@ logmsg $LOG_INFO "setting up testing (chroot) environment"
 # Copy the testdata input
 cp "$TESTIN" "$WORKDIR/testdata.in"
 
-# shellcheck disable=SC2174
-mkdir -p -m 0711 ../../bin ../../dj-bin ../../dev
-# copy a support program for interactive problems:
-cp -pL "$RUNPIPE" ../../dj-bin/runpipe
-chmod a+rx        ../../dj-bin/runpipe
+if [ ! -d ../../bin ] || [ ! -d ../../dev ]; then
+	# shellcheck disable=SC2174
+	mkdir -p -m 0711 ../../bin ../../dev
+fi
+if [ $COMBINED_RUN_COMPARE -eq 1 ]; then
+	if [ ! -d ../../dj-bin ]; then
+		# shellcheck disable=SC2174
+		mkdir -p -m 0711 ../../dj-bin
+	fi
+	# copy a support program for interactive problems:
+	cp -pL "$RUNPIPE" ../../dj-bin/runpipe
+	chmod a+rx        ../../dj-bin/runpipe
+fi
 
 # If we need to create a writable temp directory, do so
 if [ "$CREATE_WRITABLE_TEMP_DIR" ]; then
