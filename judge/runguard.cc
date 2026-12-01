@@ -94,7 +94,8 @@ const int soft_timelimit = 1;
 const int hard_timelimit = 2;
 
 const struct timespec killdelay = { 0, 100000000L }; /* 0.1 seconds */
-const struct timespec cg_delete_delay = { 0, 10000000L }; /* 0.01 seconds */
+const struct timespec cg_delete_delay = { 0, 1000000L }; /* 0.001 seconds */
+const int cg_delete_max_retries = 20;
 
 extern int errno;
 
@@ -675,9 +676,13 @@ void cgroup_delete()
 	if ( cpuset!=nullptr && strlen(cpuset)>0 ) {
 		if ( cgroup_add_controller(cg, "cpuset")==nullptr ) error(0,"cgroup_add_controller cpuset");
 	}
-	/* Clean up our cgroup */
-	nanosleep(&cg_delete_delay,nullptr);
+	/* Clean up our cgroup. Try immediately first; only sleep and retry if
+	   the kernel has not yet finished reaping processes from the cgroup. */
 	int ret = cgroup_delete_cgroup_ext(cg, CGFLAG_DELETE_IGNORE_MIGRATION | CGFLAG_DELETE_RECURSIVE);
+	for (int attempt = 0; attempt < cg_delete_max_retries && ret == ECGOTHER && errno == EBUSY; attempt++) {
+		nanosleep(&cg_delete_delay, nullptr);
+		ret = cgroup_delete_cgroup_ext(cg, CGFLAG_DELETE_IGNORE_MIGRATION | CGFLAG_DELETE_RECURSIVE);
+	}
 	// TODO: is this actually benign to ignore ECGOTHER here?
 	if ( ret!=0 && ret!=ECGOTHER ) error(ret,"deleting cgroup");
 
