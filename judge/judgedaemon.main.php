@@ -1322,6 +1322,34 @@ function compile(
     return true;
 }
 
+function hardlink_tree(string $src, string $dst): bool
+{
+    if (is_link($src)) {
+        $target = readlink($src);
+        return $target !== false && symlink($target, $dst);
+    }
+    if (is_dir($src)) {
+        $perms = fileperms($src);
+        if (!is_dir($dst) && !mkdir($dst, $perms !== false ? ($perms & 07777) : 0755, true)) {
+            return false;
+        }
+        $entries = scandir($src);
+        if ($entries === false) {
+            return false;
+        }
+        foreach ($entries as $entry) {
+            if ($entry === '.' || $entry === '..') {
+                continue;
+            }
+            if (!hardlink_tree($src . '/' . $entry, $dst . '/' . $entry)) {
+                return false;
+            }
+        }
+        return true;
+    }
+    return link($src, $dst);
+}
+
 function judge(array $judgeTask): bool
 {
     global $EXITCODES, $myhost, $options, $workdirpath, $exitsignalled, $gracefulexitsignalled, $endpointID;
@@ -1449,14 +1477,12 @@ function judge(array $judgeTask): bool
         // Copy program with all possible additional files to testcase
         // dir. Use hardlinks to preserve space with big executables.
         $programdir = $passdir . '/execdir';
-        system('mkdir -p ' . dj_escapeshellarg($programdir), $retval);
-        if ($retval!==0) {
+        if (!is_dir($programdir) && !mkdir($programdir, 0755, true)) {
             error("Could not create directory '$programdir'");
         }
 
-        foreach (glob("$workdir/compile/*") as $compile_file) {
-            system('cp -PRl ' . dj_escapeshellarg($compile_file) . ' ' . dj_escapeshellarg($programdir), $retval);
-            if ($retval!==0) {
+        foreach (glob("$workdir/compile/*") ?: [] as $compile_file) {
+            if (!hardlink_tree($compile_file, $programdir . '/' . basename($compile_file))) {
                 error("Could not copy program to '$programdir'");
             }
         }
