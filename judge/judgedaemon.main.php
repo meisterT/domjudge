@@ -78,9 +78,115 @@ function setup_curl_handle(string $restuser, string $restpass): CurlHandle|false
     return $curl_handle;
 }
 
+/** @var ?CurlMultiHandle */
+$asyncMultiHandle = null;
+/** @var array<int, array{ch: CurlHandle, endpointID: string, judgeTaskId: int, data: array, attempt: int}> */
+$asyncUploads = [];
+
+function enqueue_judging_run_upload(string $uploadEndpointID, int $judgeTaskId, array $new_judging_run, int $attempt = 1): void
+{
+    global $endpoints, $asyncMultiHandle, $asyncUploads;
+
+    if ($asyncMultiHandle === null) {
+        $asyncMultiHandle = curl_multi_init();
+    }
+
+    $endpoint = $endpoints[$uploadEndpointID];
+    $url = $endpoint['url'] . '/' . sprintf(
+        'judgehosts/add-judging-run/%s/%s',
+        urlencode($new_judging_run['hostname']),
+        urlencode((string)$judgeTaskId)
+    );
+    $ch = setup_curl_handle($endpoint['user'], $endpoint['pass']);
+    if ($ch === false) {
+        error("Failed to initialize curl handle for async upload of jt$judgeTaskId.");
+    }
+    curl_setopt($ch, CURLOPT_URL, $url);
+    curl_setopt($ch, CURLOPT_CUSTOMREQUEST, 'POST');
+    curl_setopt($ch, CURLOPT_POST, true);
+    curl_setopt($ch, CURLOPT_HTTPHEADER, ['Content-Type: multipart/form-data']);
+    curl_setopt($ch, CURLOPT_POSTFIELDS, $new_judging_run);
+
+    curl_multi_add_handle($asyncMultiHandle, $ch);
+    $asyncUploads[spl_object_id($ch)] = [
+        'ch' => $ch,
+        'endpointID' => $uploadEndpointID,
+        'judgeTaskId' => $judgeTaskId,
+        'data' => $new_judging_run,
+        'attempt' => $attempt,
+    ];
+
+    pump_async_uploads(false);
+}
+
+function pump_async_uploads(bool $waitAll = false): void
+{
+    global $asyncMultiHandle, $asyncUploads;
+
+    if ($asyncMultiHandle === null || empty($asyncUploads)) {
+        return;
+    }
+
+    while (!empty($asyncUploads)) {
+        do {
+            $mrc = curl_multi_exec($asyncMultiHandle, $active);
+        } while ($mrc === CURLM_CALL_MULTI_PERFORM);
+
+        while (($info = curl_multi_info_read($asyncMultiHandle)) !== false) {
+            /** @var CurlHandle $ch */
+            $ch = $info['handle'];
+            $id = spl_object_id($ch);
+            $meta = $asyncUploads[$id] ?? null;
+            unset($asyncUploads[$id]);
+
+            $status = (int)curl_getinfo($ch, CURLINFO_HTTP_CODE);
+            $curlErr = $info['result'] !== CURLE_OK ? curl_error($ch) : '';
+            curl_multi_remove_handle($asyncMultiHandle, $ch);
+            curl_close($ch);
+
+            if ($meta === null) {
+                continue;
+            }
+
+            $judgeTaskId = $meta['judgeTaskId'];
+            $attempt = $meta['attempt'];
+            if ($info['result'] === CURLE_OK && $status >= 200 && $status < 300) {
+                logmsg(LOG_DEBUG, "Adding judging run result for jt$judgeTaskId successful.");
+            } else {
+                logmsg(
+                    LOG_WARNING,
+                    "Failed to report jt$judgeTaskId in attempt #$attempt (HTTP $status" .
+                    ($curlErr !== '' ? ", curl: $curlErr" : '') . ")."
+                );
+                if ($attempt < 5) {
+                    if ($waitAll) {
+                        $sleep_ms = 100 + random_int(200, ($attempt + 1) * 1000);
+                        dj_sleep(0.001 * $sleep_ms);
+                    }
+                    enqueue_judging_run_upload($meta['endpointID'], $judgeTaskId, $meta['data'], $attempt + 1);
+                } else {
+                    error("Final attempt of uploading jt$judgeTaskId was unsuccessful, giving up.");
+                }
+            }
+        }
+
+        if (!$waitAll || empty($asyncUploads)) {
+            break;
+        }
+        if ($active > 0) {
+            curl_multi_select($asyncMultiHandle, 0.1);
+        }
+    }
+}
+
 function close_curl_handles(): void
 {
-    global $endpoints;
+    global $endpoints, $asyncMultiHandle;
+    pump_async_uploads(true);
+    if ($asyncMultiHandle !== null) {
+        curl_multi_close($asyncMultiHandle);
+        $asyncMultiHandle = null;
+    }
     foreach ($endpoints as $id => $endpoint) {
         if (! empty($endpoint['ch'])) {
             curl_close($endpoint['ch']);
@@ -996,6 +1102,9 @@ while (true) {
         }
     }
 
+    // Wait for any in-flight async judging run uploads from this batch to finish.
+    pump_async_uploads(true);
+
     file_put_contents($success_file, $expected_uuid_pid);
 
     // Check if we were interrupted while judging, if so, exit (to avoid sleeping)
@@ -1574,18 +1683,12 @@ function judge(array $judgeTask): bool
 
     $ret = true;
     if ($result === 'correct') {
-        // Post result back asynchronously. PHP is lacking multi-threading, so
-        // we just call ourselves again.
-        $tmpfile = tempnam(TMPDIR, 'judging_run_');
-        file_put_contents($tmpfile, base64_encode(dj_json_encode($new_judging_run)));
-        $judgedaemon = BINDIR . '/judgedaemon';
-        $cmd = $judgedaemon
-            . ' -e ' . $endpointID
-            . ' -t ' . $judgeTask['judgetaskid']
-            . ' -j ' . $tmpfile
-            . ' >> /dev/null & ';
-        shell_exec($cmd);
+        // Post result back asynchronously via curl_multi so we reuse
+        // connections and avoid forking a new PHP process per testcase.
+        enqueue_judging_run_upload($endpointID, (int)$judgeTask['judgetaskid'], $new_judging_run);
     } else {
+        // Pump any completed async uploads before making a synchronous request.
+        pump_async_uploads(false);
         // This run was incorrect, only continue with the remaining judge tasks
         // if we are told to do so.
         $needsMoreWork = request(
