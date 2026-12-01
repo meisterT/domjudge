@@ -30,12 +30,12 @@ cleanup ()
 			rm -f "$WORKDIR/../../dj-bin/runpipe" 2> /dev/null || true
 		fi
 
-		# Replace testdata by symlinks to reduce disk usage
-		if [ -f "$WORKDIR/testdata.in" ]; then
+		# Replace copied testdata by symlinks to reduce disk usage
+		if [ "${TESTIN_COPIED:-0}" -eq 1 ] && [ -f "$WORKDIR/testdata.in" ]; then
 			rm -f "$WORKDIR/testdata.in"
 			ln -s "$TESTIN" "$WORKDIR/testdata.in"
 		fi
-		if [ -f "$WORKDIR/testdata.out" ]; then
+		if [ "${TESTOUT_COPIED:-0}" -eq 1 ] && [ -f "$WORKDIR/testdata.out" ]; then
 			rm -f "$WORKDIR/testdata.out"
 			ln -s "$TESTOUT" "$WORKDIR/testdata.out"
 		fi
@@ -184,8 +184,9 @@ chmod a+x "$WORKDIR" "$WORKDIR/execdir"
 
 logmsg $LOG_INFO "setting up testing (chroot) environment"
 
-# Copy the testdata input
-cp "$TESTIN" "$WORKDIR/testdata.in"
+# Hardlink the testdata input (fall back to copy across filesystems)
+TESTIN_COPIED=0
+ln "$TESTIN" "$WORKDIR/testdata.in" 2>/dev/null || { cp "$TESTIN" "$WORKDIR/testdata.in" && TESTIN_COPIED=1; }
 
 if [ ! -d ../../bin ] || [ ! -d ../../dev ]; then
 	# shellcheck disable=SC2174
@@ -246,8 +247,9 @@ if [ $COMBINED_RUN_COMPARE -eq 0 ]; then
 	# still view the diff with what the submission produced.
 	logmsg $LOG_INFO "comparing output"
 
-	# Copy testdata output, only after program has run
-	cp "$TESTOUT" "$WORKDIR/testdata.out"
+	# Hardlink testdata output, only after program has run (fall back to copy across filesystems)
+	TESTOUT_COPIED=0
+	ln "$TESTOUT" "$WORKDIR/testdata.out" 2>/dev/null || { cp "$TESTOUT" "$WORKDIR/testdata.out" && TESTOUT_COPIED=1; }
 
 	logmsg $LOG_DEBUG "starting compare script '$COMPARE_SCRIPT'"
 
