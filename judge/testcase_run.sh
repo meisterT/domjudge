@@ -280,11 +280,27 @@ if [ -s feedback/judgeerror.txt ]; then
 	cat feedback/judgeerror.txt >> feedback/judgemessage.txt
 fi
 
-logmsg $LOG_DEBUG "checking compare script exit-status: $exitcode"
-if grep '^time-result: .*timelimit' compare.meta >/dev/null 2>&1 ; then
-	logmsg $LOG_ERR "Comparing aborted after $SCRIPTTIMELIMIT seconds, compare script output:\\n$(cat compare.tmp)"
-	cleanexit ${E_COMPARE_ERROR:-1}
+compare_time_result=""
+compare_validator_exited_first=""
+compare_exitcode=""
+if [ -r compare.meta ]; then
+	while IFS=: read -r key val || [ -n "$key" ]; do
+		val="${val# }"
+		case "$key" in
+			time-result)            compare_time_result="$val" ;;
+			validator-exited-first) compare_validator_exited_first="$val" ;;
+			exitcode)               compare_exitcode="$val" ;;
+		esac
+	done < compare.meta
 fi
+
+logmsg $LOG_DEBUG "checking compare script exit-status: $exitcode"
+case "$compare_time_result" in
+	*timelimit*)
+		logmsg $LOG_ERR "Comparing aborted after $SCRIPTTIMELIMIT seconds, compare script output:\\n$(cat compare.tmp)"
+		cleanexit ${E_COMPARE_ERROR:-1}
+		;;
+esac
 # Append output validator stdin/stderr - display extra?
 if [ -s compare.tmp ]; then
 	printf "\\n---------- output validator stdout/stderr messages ----------\\n" >> feedback/judgemessage.txt
@@ -300,49 +316,74 @@ if [ ! -r program.meta ]; then
 	error "'program.meta' not readable"
 fi
 logmsg $LOG_DEBUG "checking program run exit-status"
-# There's no bash YAML parser, and the format is rigid enough that we
-# can parse it with grep here.
-timeused=$(        grep '^time-used: '    program.meta | sed 's/time-used: //')
-program_cputime=$( grep '^cpu-time: '     program.meta | sed 's/cpu-time: //')
-program_walltime=$(grep '^wall-time: '    program.meta | sed 's/wall-time: //')
-program_exit=$(    grep '^exitcode: '     program.meta | sed 's/exitcode: //')
-program_stdout=$(  grep '^stdout-bytes: ' program.meta | sed 's/stdout-bytes: //')
-program_stderr=$(  grep '^stderr-bytes: ' program.meta | sed 's/stderr-bytes: //')
-memory_bytes=$(    grep '^memory-bytes: ' program.meta | sed 's/memory-bytes: //')
+# There's no POSIX sh YAML parser, and the format is rigid enough that we
+# can parse it with a single read loop here without spawning grep/sed.
+timeused=""
+program_cputime=""
+program_walltime=""
+program_exit=""
+program_stdout=""
+program_stderr=""
+memory_bytes=""
+program_time_result=""
+program_output_truncated=""
+while IFS=: read -r key val || [ -n "$key" ]; do
+	val="${val# }"
+	case "$key" in
+		time-used)        timeused="$val" ;;
+		cpu-time)         program_cputime="$val" ;;
+		wall-time)        program_walltime="$val" ;;
+		exitcode)         program_exit="$val" ;;
+		stdout-bytes)     program_stdout="$val" ;;
+		stderr-bytes)     program_stderr="$val" ;;
+		memory-bytes)     memory_bytes="$val" ;;
+		time-result)      program_time_result="$val" ;;
+		output-truncated) program_output_truncated="$val" ;;
+	esac
+done < program.meta
 resourceinfo="\
 runtime: ${program_cputime}s cpu, ${program_walltime}s wall
 memory used: ${memory_bytes} bytes"
 
-if [ $COMBINED_RUN_COMPARE -eq 1 ] && grep '^validator-exited-first: true' compare.meta > /dev/null 2>&1 && grep '^exitcode: 43' compare.meta > /dev/null 2>&1 ; then
+if [ $COMBINED_RUN_COMPARE -eq 1 ] && [ "$compare_validator_exited_first" = "true" ] && [ "$compare_exitcode" = "43" ] ; then
 	# For interactive problems with combined run/compare scripts, a
 	# WA may override TLE and RTE.
 	# FIXME: Maybe we are interested in when what program exited. If so, we
 	# can write this to compare.meta
-	if grep '^time-result: .*timelimit' program.meta >/dev/null 2>&1 ; then
-		echo "Timelimit exceeded, but validator exited first with WA." >>system.out
-	elif [ "$program_exit" != "0" ]; then
-		echo "Non-zero exitcode $program_exit, but validator exited first with WA." >>system.out
-	fi
+	case "$program_time_result" in
+		*timelimit*)
+			echo "Timelimit exceeded, but validator exited first with WA." >>system.out
+			;;
+		*)
+			if [ "$program_exit" != "0" ]; then
+				echo "Non-zero exitcode $program_exit, but validator exited first with WA." >>system.out
+			fi
+			;;
+	esac
 	echo "$resourceinfo" >>system.out
 	cleanexit ${E_WRONG_ANSWER:-1}
 fi
 
-if grep '^time-result: .*timelimit' program.meta >/dev/null 2>&1 ; then
-	echo "Timelimit exceeded." >>system.out
-	echo "$resourceinfo" >>system.out
-	cleanexit ${E_TIMELIMIT:-1}
-fi
+case "$program_time_result" in
+	*timelimit*)
+		echo "Timelimit exceeded." >>system.out
+		echo "$resourceinfo" >>system.out
+		cleanexit ${E_TIMELIMIT:-1}
+		;;
+esac
 if [ "$program_exit" != "0" ]; then
 	echo "Non-zero exitcode $program_exit" >>system.out
 	echo "$resourceinfo" >>system.out
 	cleanexit ${E_RUN_ERROR:-1}
 fi
 
-if grep -E '^output-truncated: ([a-z]+,)*stdout(,[a-z]+)*' program.meta >/dev/null 2>&1 ; then
-	echo "Output limit exceeded: $program_stdout > $((FILELIMIT*1024))" >>system.out
-	echo "$resourceinfo" >>system.out
-	cleanexit ${E_OUTPUT_LIMIT:-1}
-fi
+case ",$program_output_truncated," in
+	*,stdout,*)
+		echo "Output limit exceeded: $program_stdout > $((FILELIMIT*1024))" >>system.out
+		echo "$resourceinfo" >>system.out
+		cleanexit ${E_OUTPUT_LIMIT:-1}
+		;;
+esac
 
 if [ $exitcode -eq 42 ]; then
 	echo "Correct!" >>system.out
