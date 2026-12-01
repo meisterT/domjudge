@@ -172,10 +172,13 @@ PREFIX="/${PARENT_DIR##*/}/${PWD##*/}"
 chmod a+x "$WORKDIR" "$WORKDIR/execdir"
 
 # Create files which are expected to exist:
-touch system.out                 # Judging system output (info/debug/error)
-touch program.out program.err    # Program output and stderr (for extra information)
-touch program.meta runguard.err  # Metadata and runguard stderr
-touch compare.meta compare.err   # Compare runguard metadata and stderr
+: >> system.out                  # Judging system output (info/debug/error)
+: >> program.out                 # Program output
+: >> program.err                 # Program stderr (for extra information)
+: >> program.meta                # Metadata
+: >> runguard.err                # Runguard stderr
+: >> compare.meta                # Compare runguard metadata
+: >> compare.err                 # Compare runguard stderr
 
 logmsg $LOG_INFO "setting up testing (chroot) environment"
 
@@ -257,7 +260,7 @@ chmod -R go-w feedback
 
 # Make sure that feedback file exists, since we assume this later.
 if [ ! -f feedback/judgemessage.txt ]; then
-	touch feedback/judgemessage.txt
+	: >> feedback/judgemessage.txt
 fi
 
 # Append output validator error messages
