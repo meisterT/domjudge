@@ -35,13 +35,14 @@
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <sys/param.h>
-#include <sys/select.h>
+#include <sys/epoll.h>
 #include <sys/stat.h>
 #include <sys/time.h>
 #include <sys/times.h>
 #include <sys/resource.h>
 #include <sys/types.h>
 #include <cerrno>
+#include <cstdint>
 #include <fcntl.h>
 #include <csignal>
 #include <cstdlib>
@@ -154,9 +155,8 @@ int use_splice;
 
 pid_t child_pid = -1;
 
-static volatile sig_atomic_t received_SIGCHLD = 0;
-static volatile sig_atomic_t received_signal = -1;
-static volatile sig_atomic_t error_in_signalhandler = 0;
+int received_signal = -1;
+int signal_pipe[2] = {-1, -1};
 
 int child_pipefd[3][2];
 int child_redirfd[3];
@@ -225,25 +225,6 @@ void verbose(const char *format, ...)
 	}
 
 	va_end(ap);
-}
-
-// These functions are called from signal handlers, so they
-// must only call async-signal-safe functions.
-// write() is async-signal-safe, printf and variants are not.
-void verbose_from_signalhandler(const char* msg)
-{
-	if (!be_quiet && be_verbose) {
-		write(STDERR_FILENO, msg, strlen(msg));
-	}
-}
-
-void warning_from_signalhandler(const char* msg)
-{
-	if (!be_quiet) {
-		// Do not include timing here, as it wouldn't be safe from a signalhandler.
-		// TODO: Consider rewriting using clock_gettime in the future.
-		write(STDERR_FILENO, msg, strlen(msg));
-	}
 }
 
 void error(int errnum, const char *format, ...)
@@ -686,64 +667,89 @@ void cgroup_delete()
 	verbose("deleted cgroup '%s'",cgroupname);
 }
 
-void terminate(int sig)
+static void signal_pipe_handler(int sig)
 {
-	struct sigaction sigact;
-
-	/* Reset signal handlers to default */
-	sigact.sa_handler = SIG_DFL;
-	sigact.sa_flags = 0;
-	if ( sigemptyset(&sigact.sa_mask)!=0 ) {
-		warning_from_signalhandler("could not initialize signal mask");
-	}
-	if ( sigaction(SIGTERM,&sigact,nullptr)!=0 ) {
-		warning_from_signalhandler("could not restore signal handler");
-	}
-	if ( sigaction(SIGALRM,&sigact,nullptr)!=0 ) {
-		warning_from_signalhandler("could not restore signal handler");
-	}
-
-	if ( sig==SIGALRM ) {
-		if (runpipe_pid > 0) {
-			warning_from_signalhandler("sending SIGUSR1 to runpipe");
-			kill(runpipe_pid, SIGUSR1);
-		}
-
-		walllimit_reached |= hard_timelimit;
-		warning_from_signalhandler("timelimit exceeded (hard wall time): aborting command");
-	} else {
-		warning_from_signalhandler("received signal: aborting command");
-	}
-
-	received_signal = sig;
-
-	/* First try to kill graciously, then hard.
-	   Don't report an already exited process as error. */
-	verbose_from_signalhandler("sending SIGTERM");
-	if ( kill(-child_pid,SIGTERM)!=0 && errno!=ESRCH ) {
-		warning_from_signalhandler("error sending SIGTERM to command");
-		error_in_signalhandler = 1;
-		return;
-	}
-
-	/* Prefer nanosleep over sleep because of higher resolution and
-	   it does not interfere with signals. */
-	nanosleep(&killdelay,nullptr);
-
-	verbose_from_signalhandler("sending SIGKILL");
-	if ( kill(-child_pid,SIGKILL)!=0 && errno!=ESRCH ) {
-		warning_from_signalhandler("error sending SIGKILL to command");
-		error_in_signalhandler = 1;
-		return;
-	}
-
-	/* Wait another while to make sure the process is killed by now. */
-	nanosleep(&killdelay,nullptr);
+	int saved_errno = errno;
+	uint8_t s = static_cast<uint8_t>(sig);
+	ssize_t r = write(signal_pipe[PIPE_IN], &s, sizeof(s));
+	(void)r;
+	errno = saved_errno;
 }
 
-static void child_handler(int sig)
+void set_non_blocking(int fd)
 {
-	received_SIGCHLD = 1;
+	int flags = fcntl(fd, F_GETFL, 0);
+	if ( flags == -1 ) error(errno, "fcntl F_GETFL on fd %d", fd);
+	if ( fcntl(fd, F_SETFL, flags | O_NONBLOCK) == -1 ) {
+		error(errno, "fcntl F_SETFL O_NONBLOCK on fd %d", fd);
+	}
+}
+
+void setup_signal_pipe(bool install_term_alrm, bool restart_term_alrm)
+{
+	if ( pipe2(signal_pipe, O_CLOEXEC | O_NONBLOCK) != 0 ) {
+		error(errno, "creating signal pipe");
+	}
+
+	sigset_t emptymask;
+	if ( sigemptyset(&emptymask) != 0 ) error(errno, "creating empty signal mask");
+	if ( sigprocmask(SIG_SETMASK, &emptymask, nullptr) != 0 ) {
+		error(errno, "unmasking signals");
+	}
+
+	struct sigaction sigact{};
+	sigact.sa_handler = signal_pipe_handler;
+	sigact.sa_flags   = SA_RESTART;
+	sigact.sa_mask    = emptymask;
+	if ( sigaction(SIGCHLD, &sigact, nullptr) != 0 ) {
+		error(errno, "installing SIGCHLD handler");
+	}
+
+	if ( install_term_alrm ) {
+		sigact.sa_flags = restart_term_alrm ? SA_RESTART : 0;
+		if ( sigaction(SIGTERM, &sigact, nullptr) != 0 ) {
+			error(errno, "installing SIGTERM handler");
+		}
+		if ( use_walltime && sigaction(SIGALRM, &sigact, nullptr) != 0 ) {
+			error(errno, "installing SIGALRM handler");
+		}
+	}
+}
+
+void kill_process_group(pid_t pgid, int first_sig, bool escalate_sigkill)
+{
+	if ( pgid <= 0 ) return;
+	verbose("sending signal %d to pgid %d", first_sig, pgid);
+	if ( kill(-pgid, first_sig) != 0 && errno != ESRCH ) {
+		error(errno, "error sending signal %d to pgid %d", first_sig, pgid);
+	}
+	if ( escalate_sigkill ) {
+		/* Prefer nanosleep over sleep because of higher resolution and
+		   it does not interfere with signals. */
+		nanosleep(&killdelay, nullptr);
+		verbose("sending SIGKILL to pgid %d", pgid);
+		if ( kill(-pgid, SIGKILL) != 0 && errno != ESRCH ) {
+			error(errno, "error sending SIGKILL to pgid %d", pgid);
+		}
+		/* Wait another while to make sure the process is killed by now. */
+		nanosleep(&killdelay, nullptr);
+	}
+}
+
+void terminate_child(int sig)
+{
+	if ( sig == SIGALRM ) {
+		if ( runpipe_pid > 0 ) {
+			warning("sending SIGUSR1 to runpipe");
+			kill(runpipe_pid, SIGUSR1);
+		}
+		walllimit_reached |= hard_timelimit;
+		warning("timelimit exceeded (hard wall time): aborting command");
+	} else {
+		warning("received signal: aborting command");
+	}
+	received_signal = sig;
+	kill_process_group(child_pid, SIGTERM, true);
 }
 
 int userid(char *name)
@@ -971,83 +977,81 @@ void setrestrictions()
 	}
 }
 
-void pump_pipes(fd_set* readfds, size_t data_read[], size_t data_passed[])
+void pump_pipe(int i, size_t data_read[], size_t data_passed[])
 {
 	char buf[BUF_SIZE];
 	ssize_t nread, nwritten;
 	size_t to_read, to_write;
 
-	/* Check to see if data is available and pass it on */
-	for(int i=1; i<=2; i++) {
-		if ( child_pipefd[i][PIPE_OUT] != -1 &&
-		     FD_ISSET(child_pipefd[i][PIPE_OUT], readfds) ) {
+	while ( child_pipefd[i][PIPE_OUT] != -1 ) {
+		if ( limit_streamsize && data_passed[i] == streamsize ) {
+			/* Throw away data if we're at the output limit, but
+			   still count how much data we consumed  */
+			nread = read(child_pipefd[i][PIPE_OUT], buf, BUF_SIZE);
+		} else {
+			/* Otherwise copy the output to a file */
+			to_read = BUF_SIZE;
+			if ( limit_streamsize ) {
+				to_read = min(BUF_SIZE, streamsize - data_passed[i]);
+			}
 
-			if (limit_streamsize && data_passed[i] == streamsize) {
-				/* Throw away data if we're at the output limit, but
-				   still count how much data we consumed  */
-				nread = read(child_pipefd[i][PIPE_OUT], buf, BUF_SIZE);
+			if ( use_splice ) {
+				nread = splice(child_pipefd[i][PIPE_OUT], nullptr,
+				               child_redirfd[i], nullptr,
+				               to_read, SPLICE_F_MOVE | SPLICE_F_NONBLOCK);
+
+				if ( nread == -1 && errno == EINTR ) continue;
+				if ( nread == -1 && errno == EINVAL ) {
+					use_splice = 0;
+					verbose("splice failed, switching to read/write");
+					continue;
+				}
+				if ( nread == -1 && errno == EPIPE ) {
+					/* This happens when the child process has
+					   exited and the pipe is closed. */
+					nread = 0;
+					errno = 0;
+				}
 			} else {
-				/* Otherwise copy the output to a file */
-				to_read = BUF_SIZE;
-				if (limit_streamsize) {
-					to_read = min(BUF_SIZE, streamsize-data_passed[i]);
-				}
-
-				if ( use_splice ) {
-					nread = splice(child_pipefd[i][PIPE_OUT], nullptr,
-					               child_redirfd[i], nullptr,
-					               to_read, SPLICE_F_MOVE | SPLICE_F_NONBLOCK);
-
-					if ( nread==-1 && errno==EINVAL ) {
-						use_splice = 0;
-						verbose("splice failed, switching to read/write");
-						/* Setting errno here to repeat the copy. */
-						errno = EAGAIN;
-					}
-					if ( nread==-1 && errno==EPIPE ) {
-						/* This happens when the child process has
-						   exited and the pipe is closed. */
-						nread = 0;
-						errno = 0;
-					}
-				} else {
-					nread = read(child_pipefd[i][PIPE_OUT], buf, to_read);
-					if ( nread>0 ) {
-						to_write = nread;
-						while ( to_write>0 ) {
-							nwritten = write(child_redirfd[i], buf, to_write);
-							if ( nwritten==-1 ) {
-								nread = -1;
-								break;
-							}
-							to_write -= nwritten;
+				nread = read(child_pipefd[i][PIPE_OUT], buf, to_read);
+				if ( nread > 0 ) {
+					to_write = static_cast<size_t>(nread);
+					size_t offset = 0;
+					while ( to_write > 0 ) {
+						nwritten = write(child_redirfd[i], buf + offset, to_write);
+						if ( nwritten == -1 ) {
+							if ( errno == EINTR ) continue;
+							nread = -1;
+							break;
 						}
+						offset += static_cast<size_t>(nwritten);
+						to_write -= static_cast<size_t>(nwritten);
 					}
 				}
+			}
 
-				if ( nread>0 ) data_passed[i] += nread;
+			if ( nread > 0 ) data_passed[i] += static_cast<size_t>(nread);
 
-				/* print message if we're at the streamsize limit */
-				if (limit_streamsize && data_passed[i] == streamsize) {
-					verbose("child fd %i limit reached",i);
-				}
+			/* print message if we're at the streamsize limit */
+			if ( limit_streamsize && data_passed[i] == streamsize ) {
+				verbose("child fd %i limit reached", i);
 			}
-			if ( nread==-1 ) {
-				if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
-				error(errno,"copying data fd %d",i);
-			}
-			if ( nread==0 ) {
-				/* EOF detected: close fd and indicate this with -1 */
-				if ( close(child_pipefd[i][PIPE_OUT])!=0 ) {
-					error(errno,"closing pipe for fd %d",i);
-				}
-				child_pipefd[i][PIPE_OUT] = -1;
-				continue;
-			}
-			data_read[i] += nread;
 		}
+		if ( nread == -1 ) {
+			if ( errno == EINTR ) continue;
+			if ( errno == EAGAIN || errno == EWOULDBLOCK ) return;
+			error(errno, "copying data fd %d", i);
+		}
+		if ( nread == 0 ) {
+			/* EOF detected: close fd and indicate this with -1 */
+			if ( close(child_pipefd[i][PIPE_OUT]) != 0 ) {
+				error(errno, "closing pipe for fd %d", i);
+			}
+			child_pipefd[i][PIPE_OUT] = -1;
+			return;
+		}
+		data_read[i] += static_cast<size_t>(nread);
 	}
-
 }
 
 bool cgroup_is_v2() {
@@ -1081,11 +1085,9 @@ int main(int argc, char **argv)
 	double tmpd;
 	size_t data_read[3];
 	size_t data_passed[3];
-	size_t total_data;
 	char str[256];
 
 	struct itimerval itimer;
-	struct sigaction sigact;
 
 	progname = argv[0];
 
@@ -1277,24 +1279,7 @@ int main(int argc, char **argv)
 		if ( pipe(child_pipefd[i])!=0 ) error(errno,"creating pipe for fd %d",i);
 	}
 
-	sigset_t emptymask;
-	if ( sigemptyset(&emptymask)!=0 ) error(errno,"creating empty signal mask");
-
-	/* unmask all signals, except SIGCHLD: detected in pselect() below */
-	sigset_t sigmask = emptymask;
-	if ( sigaddset(&sigmask, SIGCHLD)!=0 ) error(errno,"setting signal mask");
-	if ( sigprocmask(SIG_SETMASK, &sigmask, nullptr)!=0 ) {
-		error(errno,"unmasking signals");
-	}
-
-	/* Construct signal handler for SIGCHLD detection in pselect(). */
-	received_SIGCHLD = 0;
-	sigact.sa_handler = child_handler;
-	sigact.sa_flags   = 0;
-	sigact.sa_mask    = emptymask;
-	if ( sigaction(SIGCHLD,&sigact,nullptr)!=0 ) {
-		error(errno,"installing signal handler");
-	}
+	setup_signal_pipe(true, true);
 
 	if ( cpuset!=nullptr && strlen(cpuset)>0 ) {
 		int ret = strtol(cpuset, &ptr, 10);
@@ -1356,6 +1341,12 @@ int main(int argc, char **argv)
 	case -1: /* error */
 		error(errno,"cannot fork");
 	case  0: /* run controlled command */
+		signal(SIGCHLD, SIG_DFL);
+		signal(SIGTERM, SIG_DFL);
+		signal(SIGALRM, SIG_DFL);
+		close(signal_pipe[PIPE_OUT]);
+		close(signal_pipe[PIPE_IN]);
+
 		/* Apply all restrictions for child process. */
 		setrestrictions();
 		verbose("setrestrictions() done");
@@ -1405,6 +1396,7 @@ int main(int argc, char **argv)
 			if ( close(child_pipefd[i][PIPE_IN])!=0 ) {
 				error(errno,"closing pipe for fd %i",i);
 			}
+			set_non_blocking(child_pipefd[i][PIPE_OUT]);
 		}
 
 		/* Redirect child stdout/stderr to file */
@@ -1427,29 +1419,7 @@ int main(int argc, char **argv)
 		}
 		verbose("redirection done in parent");
 
-		if ( sigemptyset(&emptymask)!=0 ) error(errno,"creating empty signal mask");
-
-		/* Construct one-time signal handler to terminate() for TERM
-		   and ALRM signals. */
-		sigset_t sigmask = emptymask;
-		if ( sigaddset(&sigmask,SIGALRM)!=0 ||
-		     sigaddset(&sigmask,SIGTERM)!=0 ) error(errno,"setting signal mask");
-
-		sigact.sa_handler = terminate;
-		sigact.sa_flags   = SA_RESETHAND | SA_RESTART;
-		sigact.sa_mask    = sigmask;
-
-		/* Kill child command when we receive SIGTERM */
-		if ( sigaction(SIGTERM,&sigact,nullptr)!=0 ) {
-			error(errno,"installing signal handler");
-		}
-
 		if ( use_walltime ) {
-			/* Kill child when we receive SIGALRM */
-			if ( sigaction(SIGALRM,&sigact,nullptr)!=0 ) {
-				error(errno,"installing signal handler");
-			}
-
 			/* Trigger SIGALRM via setitimer:  */
 			itimer.it_interval.tv_sec  = 0;
 			itimer.it_interval.tv_usec = 0;
@@ -1466,62 +1436,90 @@ int main(int argc, char **argv)
 			error(errno,"getting start clock ticks");
 		}
 
+		int epoll_fd = epoll_create1(EPOLL_CLOEXEC);
+		if ( epoll_fd < 0 ) error(errno, "creating epoll");
+
+		auto epoll_add = [&](int fd) {
+			struct epoll_event ev{};
+			ev.events = EPOLLIN;
+			ev.data.fd = fd;
+			if ( epoll_ctl(epoll_fd, EPOLL_CTL_ADD, fd, &ev) != 0 ) {
+				error(errno, "adding fd %d to epoll", fd);
+			}
+		};
+		epoll_add(signal_pipe[PIPE_OUT]);
+		for (int i = 1; i <= 2; i++) {
+			epoll_add(child_pipefd[i][PIPE_OUT]);
+		}
+
 		/* Wait for child data or exit.
 		   Initialize status here to quelch clang++ warning about
 		   uninitialized value; it is set by the wait() call. */
 		int status = 0;
+		bool child_exited = false;
+		bool terminated = false;
 		/* We start using splice() to copy data from child to parent
 		   I/O file descriptors. If that fails (not all I/O
 		   source - dest combinations support it), then we revert to
 		   using read()/write(). */
 		use_splice = 1;
-		fd_set readfds;
-		while ( 1 ) {
+		const int MAX_EVENTS = 8;
+		struct epoll_event events[MAX_EVENTS];
+		while ( !child_exited ) {
+			int num_events = epoll_wait(epoll_fd, events, MAX_EVENTS, -1);
+			if ( num_events == -1 ) {
+				if ( errno == EINTR ) continue;
+				error(errno,"waiting for child data");
+			}
 
-			FD_ZERO(&readfds);
-			int nfds = -1;
-			for(int i=1; i<=2; i++) {
-				if ( child_pipefd[i][PIPE_OUT]>=0 ) {
-					FD_SET(child_pipefd[i][PIPE_OUT],&readfds);
-					nfds = max(nfds,child_pipefd[i][PIPE_OUT]);
+			for (int e = 0; e < num_events; e++) {
+				int fd = events[e].data.fd;
+				if ( fd == signal_pipe[PIPE_OUT] ) {
+					uint8_t sigbuf[32];
+					ssize_t n;
+					while ( (n = read(signal_pipe[PIPE_OUT], sigbuf, sizeof(sigbuf))) > 0 ) {
+						for (ssize_t k = 0; k < n; k++) {
+							int sig = sigbuf[k];
+							if ( (sig == SIGALRM || sig == SIGTERM) && !terminated ) {
+								terminated = true;
+								terminate_child(sig);
+							}
+						}
+					}
+					if ( n == -1 && errno != EAGAIN && errno != EWOULDBLOCK ) {
+						error(errno, "reading signal pipe");
+					}
+					pid_t pid;
+					while ( (pid = waitpid(-1, &status, WNOHANG)) > 0 ) {
+						if ( pid == child_pid ) {
+							child_exited = true;
+							break;
+						}
+					}
+					if ( pid == -1 && errno != ECHILD ) {
+						error(errno, "waiting on child");
+					}
+					if ( child_exited ) break;
+				} else {
+					for (int i = 1; i <= 2; i++) {
+						if ( fd == child_pipefd[i][PIPE_OUT] ) {
+							pump_pipe(i, data_read, data_passed);
+							break;
+						}
+					}
 				}
 			}
-
-			int r = pselect(nfds+1, &readfds, nullptr, NULL, NULL, &emptymask);
-			if ( r==-1 && errno!=EINTR ) error(errno,"waiting for child data");
-			if (error_in_signalhandler) {
-				error(errno, "error in signal handler, exiting");
-			}
-
-			if ( received_SIGCHLD || received_signal == SIGALRM ) {
-				pid_t pid;
-				if ( (pid = wait(&status))<0 ) error(errno,"waiting on child");
-				if ( pid==child_pid ) break;
-			}
-
-			pump_pipes(&readfds, data_read, data_passed);
 		}
 
-		/* Reset pipe filedescriptors to use blocking I/O. */
-		FD_ZERO(&readfds);
-		for(int i=1; i<=2; i++) {
-			if ( child_pipefd[i][PIPE_OUT]>=0 ) {
-				FD_SET(child_pipefd[i][PIPE_OUT],&readfds);
-				int r = fcntl(child_pipefd[i][PIPE_OUT], F_GETFL);
-				if (r == -1) {
-					error(errno, "fcntl, getting flags");
-				}
-				r = fcntl(child_pipefd[i][PIPE_OUT], F_SETFL, r ^ O_NONBLOCK);
-				if (r == -1) {
-					error(errno, "fcntl, setting flags");
-				}
+		for (int i = 1; i <= 2; i++) {
+			if ( child_pipefd[i][PIPE_OUT] >= 0 ) {
+				pump_pipe(i, data_read, data_passed);
 			}
 		}
 
-		do {
-			total_data = data_passed[1] + data_passed[2];
-			pump_pipes(&readfds, data_read, data_passed);
-		} while ( data_passed[1] + data_passed[2] > total_data );
+		close(epoll_fd);
+		close(signal_pipe[PIPE_OUT]);
+		close(signal_pipe[PIPE_IN]);
 
 		/* Close the output files */
 		for(int i=1; i<=2; i++) {
