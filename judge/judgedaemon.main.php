@@ -1459,6 +1459,405 @@ function hardlink_tree(string $src, string $dst): bool
     return link($src, $dst);
 }
 
+/**
+ * Execute a command directly without a shell via proc_open().
+ *
+ * @param list<string> $cmd
+ */
+function run_proc(
+    array $cmd,
+    ?string $stdinFile = null,
+    ?string $stdoutFile = null,
+    ?string $stderrFile = null,
+    bool $mergeStderrToStdout = false
+): int {
+    $descriptors = [];
+    $openedStreams = [];
+
+    if ($stdinFile !== null) {
+        $descriptors[0] = ['file', $stdinFile, 'r'];
+    }
+    if ($stdoutFile !== null && $mergeStderrToStdout) {
+        $fp = fopen($stdoutFile, 'w');
+        if ($fp === false) {
+            error("Could not open '$stdoutFile' for writing");
+        }
+        $openedStreams[] = $fp;
+        $descriptors[1] = $fp;
+        $descriptors[2] = $fp;
+    } else {
+        if ($stdoutFile !== null) {
+            $descriptors[1] = ['file', $stdoutFile, 'w'];
+        }
+        if ($stderrFile !== null) {
+            $descriptors[2] = ['file', $stderrFile, 'w'];
+        }
+    }
+
+    $proc = proc_open($cmd, $descriptors, $pipes);
+    if ($proc === false) {
+        foreach ($openedStreams as $fp) {
+            fclose($fp);
+        }
+        error("Could not execute command: " . implode(' ', $cmd));
+    }
+
+    $exitcode = proc_close($proc);
+    foreach ($openedStreams as $fp) {
+        fclose($fp);
+    }
+    return $exitcode;
+}
+
+function chmod_recursive_mask(string $path, int $clearBits): void
+{
+    if (is_link($path)) {
+        return;
+    }
+    $perms = fileperms($path);
+    if ($perms !== false) {
+        chmod($path, ($perms & 07777) & ~$clearBits);
+    }
+    if (is_dir($path)) {
+        $entries = scandir($path);
+        if ($entries !== false) {
+            foreach ($entries as $entry) {
+                if ($entry === '.' || $entry === '..') {
+                    continue;
+                }
+                chmod_recursive_mask($path . '/' . $entry, $clearBits);
+            }
+        }
+    }
+}
+
+/**
+ * In-process equivalent of testcase_run.sh: runs the compiled submission and
+ * output validator for a single testcase pass and returns the verdict string.
+ */
+function run_testcase(
+    string $testin,
+    string $testout,
+    string $timelimit,
+    string $workdir,
+    string $run_script,
+    string $compare_script,
+    ?string $compare_args,
+    ?string $cpuset,
+    array $run_config,
+    array $compare_config
+): string {
+    global $runuser;
+
+    $runguard = BINDIR . '/runguard';
+    $runpipe = BINDIR . '/runpipe';
+    $program = 'execdir/program';
+    $combined_run_compare = ($compare_script === '');
+
+    if (!is_readable($testin)) {
+        error("test-input not found: $testin");
+    }
+    if (!is_readable($testout)) {
+        error("test-output not found: $testout");
+    }
+    if (!is_dir($workdir) || !is_writable($workdir) || !is_executable($workdir)) {
+        error("Workdir not found or not writable: $workdir");
+    }
+    if (!is_executable("$workdir/$program")) {
+        error("submission program not found or not executable: '$workdir/$program'");
+    }
+    if (!is_executable($run_script)) {
+        error("run script not found or not executable: $run_script");
+    }
+    if (!is_executable($runguard)) {
+        error("runguard not found or not executable: $runguard");
+    }
+    if (!$combined_run_compare && !is_executable($compare_script)) {
+        error("compare script not found or not executable: $compare_script");
+    }
+
+    putenv('COMBINED_RUN_COMPARE=' . ($combined_run_compare ? '1' : '0'));
+
+    $orig_cwd = getcwd();
+    if (!chdir($workdir)) {
+        error("Could not chdir to '$workdir'");
+    }
+
+    $testin_copied = false;
+    $testout_copied = false;
+
+    try {
+        $real_pwd = realpath('.');
+        if ($real_pwd === false) {
+            error("Could not resolve realpath of '$workdir'");
+        }
+        $prefix = '/' . basename(dirname($real_pwd)) . '/' . basename($real_pwd);
+        $chroot_root = dirname(dirname($real_pwd));
+
+        // Make testing/execute dir accessible for RUNUSER:
+        foreach ([$workdir, "$workdir/execdir"] as $dir) {
+            $perms = fileperms($dir);
+            if ($perms !== false) {
+                chmod($dir, ($perms & 07777) | 0111);
+            }
+        }
+
+        // Create files which are expected to exist:
+        foreach (['system.out', 'program.out', 'program.err', 'program.meta', 'runguard.err', 'compare.meta', 'compare.err'] as $f) {
+            touch($f);
+        }
+
+        // Hardlink the testdata input (fall back to copy across filesystems)
+        if (!@link($testin, "$workdir/testdata.in")) {
+            if (!copy($testin, "$workdir/testdata.in")) {
+                error("Could not copy '$testin' to '$workdir/testdata.in'");
+            }
+            $testin_copied = true;
+        }
+
+        foreach (['../../bin', '../../dev'] as $d) {
+            if (!is_dir($d)) {
+                mkdir($d, 0711, true);
+                chmod($d, 0711);
+            }
+        }
+        if ($combined_run_compare) {
+            if (!is_dir('../../dj-bin')) {
+                mkdir('../../dj-bin', 0711, true);
+                chmod('../../dj-bin', 0711);
+            }
+            if (!copy($runpipe, '../../dj-bin/runpipe')) {
+                error("Could not copy '$runpipe' to '../../dj-bin/runpipe'");
+            }
+            chmod('../../dj-bin/runpipe', 0755);
+        }
+
+        $debug = getenv('DEBUG');
+        $tmpdir_in_chroot = null;
+        if (CREATE_WRITABLE_TEMP_DIR) {
+            $tmpdir_in_chroot = "$prefix/write_tmp";
+            mkdir("$workdir/write_tmp", 0777, true);
+            chmod("$workdir/write_tmp", 0777);
+        }
+
+        $current_user_info = posix_getpwuid(posix_geteuid());
+        $current_user = $current_user_info !== false ? $current_user_info['name'] : (string)posix_geteuid();
+
+        // Build command to run the solution program within runguard:
+        $run_cmd = [$run_script, 'testdata.in', 'program.out'];
+        if ($combined_run_compare) {
+            mkdir("$workdir/feedback", 0755);
+            array_push($run_cmd, $testout, 'compare.meta', 'feedback');
+        }
+        array_push($run_cmd, 'sudo', '-n', $runguard);
+        if ($debug !== false && $debug !== '') {
+            array_push($run_cmd, '-v', '-V', 'DEBUG=' . $debug);
+        }
+        if ($tmpdir_in_chroot !== null) {
+            array_push($run_cmd, '-V', 'TMPDIR=' . $tmpdir_in_chroot);
+        }
+        if ($cpuset !== null && $cpuset !== '') {
+            array_push($run_cmd, '-P', $cpuset);
+        }
+        array_push(
+            $run_cmd,
+            '-r', $chroot_root,
+            '--nproc=' . $run_config['process_limit'],
+            '--no-core',
+            '--streamsize=' . $run_config['output_limit'],
+            '--user=' . $runuser,
+            '--group=' . RUNGROUP,
+            '--walltime=' . $timelimit,
+            '--cputime=' . $timelimit,
+            '--memsize=' . $run_config['memory_limit'],
+            '--filesize=' . $run_config['output_limit'],
+            '--stderr=program.err',
+            '--outmeta=program.meta',
+            '--',
+            "$prefix/$program"
+        );
+
+        $exitcode = run_proc($run_cmd, null, null, "$workdir/runguard.err");
+
+        if (CREATE_WRITABLE_TEMP_DIR) {
+            run_proc(['sudo', '-n', 'chown', '-R', "$current_user:", "$workdir/write_tmp"]);
+            chmod_recursive_mask("$workdir/write_tmp", 0077);
+        }
+
+        if (!$combined_run_compare) {
+            // Hardlink testdata output, only after program has run
+            if (!@link($testout, "$workdir/testdata.out")) {
+                if (!copy($testout, "$workdir/testdata.out")) {
+                    error("Could not copy '$testout' to '$workdir/testdata.out'");
+                }
+                $testout_copied = true;
+            }
+
+            mkdir("$workdir/feedback", 0777);
+            chmod("$workdir/feedback", 0777);
+
+            $cmp_cmd = ['sudo', '-n', $runguard];
+            if ($debug !== false && $debug !== '') {
+                $cmp_cmd[] = '-v';
+            }
+            if ($cpuset !== null && $cpuset !== '') {
+                array_push($cmp_cmd, '-P', $cpuset);
+            }
+            array_push(
+                $cmp_cmd,
+                '-u', $runuser,
+                '-g', RUNGROUP,
+                '-m', (string)$compare_config['script_memory_limit'],
+                '-t', (string)$compare_config['script_timelimit'],
+                '--no-core',
+                '-f', (string)$compare_config['script_filesize_limit'],
+                '-s', (string)$compare_config['script_filesize_limit'],
+                '-M', 'compare.meta',
+                '--',
+                $compare_script, 'testdata.in', 'testdata.out', 'feedback/'
+            );
+            $extra_args = trim((string)$compare_args);
+            if ($extra_args !== '') {
+                foreach (preg_split('/\s+/', $extra_args, -1, PREG_SPLIT_NO_EMPTY) ?: [] as $arg) {
+                    $cmp_cmd[] = $arg;
+                }
+            }
+
+            $exitcode = run_proc($cmp_cmd, "$workdir/program.out", "$workdir/compare.tmp", null, true);
+        }
+
+        // Make sure that all feedback files are owned by the current user/group.
+        run_proc(['sudo', '-n', 'chown', '-R', "$current_user:", "$workdir/feedback"]);
+        chmod_recursive_mask("$workdir/feedback", 0022);
+
+        $judgemessage_file = "$workdir/feedback/judgemessage.txt";
+        if (!is_file($judgemessage_file)) {
+            touch($judgemessage_file);
+        }
+
+        $judgeerror_file = "$workdir/feedback/judgeerror.txt";
+        if (is_file($judgeerror_file) && filesize($judgeerror_file) > 0) {
+            file_put_contents(
+                $judgemessage_file,
+                "\n---------- output validator (error) messages ----------\n" . file_get_contents($judgeerror_file),
+                FILE_APPEND
+            );
+        }
+
+        $compare_meta = read_metadata("$workdir/compare.meta") ?? [];
+        if (str_contains($compare_meta['time-result'] ?? '', 'timelimit')) {
+            $cmp_out = is_readable("$workdir/compare.tmp") ? file_get_contents("$workdir/compare.tmp") : '';
+            logmsg(LOG_ERR, "Comparing aborted after {$compare_config['script_timelimit']} seconds, compare script output:\n$cmp_out");
+            return 'compare-error';
+        }
+
+        if (is_file("$workdir/compare.tmp") && filesize("$workdir/compare.tmp") > 0) {
+            file_put_contents(
+                $judgemessage_file,
+                "\n---------- output validator stdout/stderr messages ----------\n" . file_get_contents("$workdir/compare.tmp"),
+                FILE_APPEND
+            );
+        }
+
+        if ($exitcode !== 42 && $exitcode !== 43) {
+            $jm = is_readable($judgemessage_file) ? file_get_contents($judgemessage_file) : '';
+            logmsg(LOG_ERR, "Comparing failed with exitcode $exitcode, compare script output:\n$jm");
+            return 'compare-error';
+        }
+
+        $program_meta = read_metadata("$workdir/program.meta");
+        if ($program_meta === null) {
+            error("'program.meta' not readable");
+        }
+
+        $program_cputime = $program_meta['cpu-time'] ?? '';
+        $program_walltime = $program_meta['wall-time'] ?? '';
+        $program_exit = $program_meta['exitcode'] ?? '';
+        $program_stdout = $program_meta['stdout-bytes'] ?? '';
+        $memory_bytes = $program_meta['memory-bytes'] ?? '';
+        $program_time_result = $program_meta['time-result'] ?? '';
+        $program_output_truncated = $program_meta['output-truncated'] ?? '';
+
+        $resourceinfo = "runtime: {$program_cputime}s cpu, {$program_walltime}s wall\n"
+            . "memory used: {$memory_bytes} bytes\n";
+
+        if (
+            $combined_run_compare
+            && ($compare_meta['validator-exited-first'] ?? '') === 'true'
+            && ($compare_meta['exitcode'] ?? '') === '43'
+        ) {
+            $msg = '';
+            if (str_contains($program_time_result, 'timelimit')) {
+                $msg = "Timelimit exceeded, but validator exited first with WA.\n";
+            } elseif ($program_exit !== '0') {
+                $msg = "Non-zero exitcode $program_exit, but validator exited first with WA.\n";
+            }
+            file_put_contents("$workdir/system.out", $msg . $resourceinfo, FILE_APPEND);
+            return 'wrong-answer';
+        }
+
+        if (str_contains($program_time_result, 'timelimit')) {
+            file_put_contents("$workdir/system.out", "Timelimit exceeded.\n" . $resourceinfo, FILE_APPEND);
+            return 'timelimit';
+        }
+
+        if ($program_exit !== '0') {
+            file_put_contents("$workdir/system.out", "Non-zero exitcode $program_exit\n" . $resourceinfo, FILE_APPEND);
+            return 'run-error';
+        }
+
+        if (str_contains(",$program_output_truncated,", ',stdout,')) {
+            $limit_bytes = (int)$run_config['output_limit'] * 1024;
+            file_put_contents(
+                "$workdir/system.out",
+                "Output limit exceeded: $program_stdout > $limit_bytes\n" . $resourceinfo,
+                FILE_APPEND
+            );
+            return 'output-limit';
+        }
+
+        if ($exitcode === 42) {
+            file_put_contents("$workdir/system.out", "Correct!\n" . $resourceinfo, FILE_APPEND);
+            return 'correct';
+        }
+
+        // $exitcode === 43
+        if (!$combined_run_compare && (!is_file("$workdir/program.out") || filesize("$workdir/program.out") === 0)) {
+            file_put_contents("$workdir/system.out", "Program produced no output.\n" . $resourceinfo, FILE_APPEND);
+            return 'no-output';
+        }
+
+        file_put_contents("$workdir/system.out", "Wrong answer.\n" . $resourceinfo, FILE_APPEND);
+        return 'wrong-answer';
+    } finally {
+        if (file_exists("$workdir/../../dj-bin/runpipe")) {
+            @unlink("$workdir/../../dj-bin/runpipe");
+        }
+        if ($testin_copied && is_file("$workdir/testdata.in")) {
+            @unlink("$workdir/testdata.in");
+            @symlink($testin, "$workdir/testdata.in");
+        }
+        if ($testout_copied && is_file("$workdir/testdata.out")) {
+            @unlink("$workdir/testdata.out");
+            @symlink($testout, "$workdir/testdata.out");
+        }
+        $perms = @fileperms($workdir);
+        if ($perms !== false) {
+            @chmod($workdir, ($perms & 07777) & ~0077);
+        }
+        if (is_file("$workdir/runguard.err") && filesize("$workdir/runguard.err") > 0) {
+            file_put_contents(
+                "$workdir/system.out",
+                "********** runguard stderr follows **********\n" . file_get_contents("$workdir/runguard.err"),
+                FILE_APPEND
+            );
+        }
+        if ($orig_cwd !== false) {
+            chdir($orig_cwd);
+        }
+    }
+}
+
 function judge(array $judgeTask): bool
 {
     global $EXITCODES, $myhost, $options, $workdirpath, $exitsignalled, $gracefulexitsignalled, $endpointID;
@@ -1596,24 +1995,18 @@ function judge(array $judgeTask): bool
             }
         }
 
-        $test_run_cmd = LIBJUDGEDIR . "/testcase_run.sh $cpuset_opt " .
-            implode(' ', array_map('dj_escapeshellarg', [
-                $input,
-                $output,
-                "$run_config[time_limit]:$hardtimelimit",
-                $passdir,
-                $run_runpath,
-                $compare_runpath,
-                $compare_config['compare_args']
-            ]));
-        system($test_run_cmd, $retval);
-
-        // What does the exitcode mean?
-        if (!isset($EXITCODES[$retval])) {
-            alert('error');
-            error("Unknown exitcode ($retval) from testcase_run.sh for s$judgeTask[submitid]");
-        }
-        $result = $EXITCODES[$retval];
+        $result = run_testcase(
+            $input,
+            $output,
+            "$run_config[time_limit]:$hardtimelimit",
+            $passdir,
+            $run_runpath,
+            $compare_runpath,
+            $compare_config['compare_args'],
+            isset($options['daemonid']) ? (string)$options['daemonid'] : null,
+            $run_config,
+            $compare_config
+        );
 
         // Try to read metadata from file
         $runtime = null;
