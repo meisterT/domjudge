@@ -783,6 +783,16 @@ long read_optarg_int(const char *desc, long minval, long maxval)
 	return arg;
 }
 
+size_t read_optarg_kb(const char *desc, long minval, size_t overflow_val)
+{
+	size_t val = static_cast<size_t>(read_optarg_int(desc, minval, LONG_MAX));
+	/* Convert limit from kB to bytes and check for overflow */
+	if ( val!=(val*1024)/1024 ) {
+		return overflow_val;
+	}
+	return val * 1024;
+}
+
 void read_optarg_time(const char *desc, double *times)
 {
 	char *optcopy;
@@ -1073,18 +1083,184 @@ bool cgroup_is_v2() {
 	return ret;
 }
 
+void arm_walltime_timer()
+{
+	if ( !use_walltime ) return;
+	/* Trigger SIGALRM via setitimer:  */
+	double tmpd;
+	struct itimerval itimer;
+	itimer.it_interval.tv_sec  = 0;
+	itimer.it_interval.tv_usec = 0;
+	itimer.it_value.tv_sec  = (int) walltimelimit[1];
+	itimer.it_value.tv_usec = (int)(modf(walltimelimit[1],&tmpd) * 1E6);
+
+	if ( setitimer(ITIMER_REAL,&itimer,nullptr)!=0 ) {
+		error(errno,"setting timer");
+	}
+	verbose("setting hard wall-time limit to %.3f seconds",walltimelimit[1]);
+}
+
+void disarm_walltime_timer()
+{
+	if ( !use_walltime ) return;
+	/* Disarm timer we set previously so if any of the
+	 * clean-up steps below are slow we are not mistaking
+	 * this for a wall-time timeout. */
+	struct itimerval itimer;
+	itimer.it_interval.tv_sec  = 0;
+	itimer.it_interval.tv_usec = 0;
+	itimer.it_value.tv_sec  = 0;
+	itimer.it_value.tv_usec = 0;
+
+	if ( setitimer(ITIMER_REAL,&itimer,nullptr)!=0 ) {
+		error(errno,"disarming timer");
+	}
+}
+
+void setup_sandbox_environment()
+{
+	char str[256];
+	char *ptr;
+
+	if ( cpuset!=nullptr && strlen(cpuset)>0 ) {
+		int ret = strtol(cpuset, &ptr, 10);
+		/* check if input is only a single integer */
+		if ( *ptr == '\0' ) {
+			/* check if we have enough cores available */
+			int nprocs = get_nprocs_conf();
+			if ( ret < 0 || ret >= nprocs ) {
+				error(0, "processor ID %d given as cpuset, but only %d cores configured",
+				      ret, nprocs);
+			}
+		}
+	}
+
+	/* Make libcgroup ready for use */
+	int ret = cgroup_init();
+	if ( ret!=0 ) {
+		error(0,"libcgroup initialization failed: %s(%d)\n", cgroup_strerror(ret), ret);
+	}
+	/* Define the cgroup name that we will use and make sure it will
+	 * be unique. Note: group names must have slashes!
+	 */
+	if ( cpuset!=nullptr && strlen(cpuset)>0 ) {
+		strncpy(str, cpuset, 16);
+		str[16] = 0;
+	} else {
+		str[0] = 0;
+	}
+	snprintf(cgroupname, 255, "domjudge/dj_cgroup_%d_%.16s_%d.%06d",
+	         getpid(), str, (int)progstarttime.tv_sec, (int)progstarttime.tv_usec);
+
+	cgroup_create();
+
+	if ( unshare(CLONE_FILES|CLONE_FS|CLONE_NEWIPC|CLONE_NEWNET|CLONE_NEWNS|CLONE_NEWUTS|CLONE_SYSVSEM)!=0 ) {
+		error(errno, "calling unshare");
+	}
+
+	/* Check if any Linux Out-Of-Memory killer adjustments have to
+	 * be made. The oom_adj or oom_score_adj is inherited by child
+	 * processes, and at least older versions of sshd seemed to set
+	 * it, leading to processes getting a timelimit instead of memory
+	 * exceeded, when running via SSH. */
+	FILE *fp = nullptr;
+	const char *oom_path = nullptr;
+	if ( !fp && (fp = fopen(OOM_PATH_NEW,"r+")) ) oom_path = OOM_PATH_NEW;
+	if ( !fp && (fp = fopen(OOM_PATH_OLD,"r+")) ) oom_path = OOM_PATH_OLD;
+	if ( fp!=nullptr ) {
+		if ( fscanf(fp,"%d",&ret)!=1 ) error(errno,"cannot read from `%s'",oom_path);
+		if ( ret<0 ) {
+			verbose("resetting `%s' from %d to %d",oom_path,ret,OOM_RESET_VALUE);
+			rewind(fp);
+			if ( fprintf(fp,"%d\n",OOM_RESET_VALUE)<=0 ) {
+				error(errno,"cannot write to `%s'",oom_path);
+			}
+		}
+		if ( fclose(fp)!=0 ) error(errno,"closing file `%s'",oom_path);
+	}
+}
+
+int decode_child_status(int status)
+{
+	/* Test whether command has finished abnormally */
+	int exitcode = 0;
+	if ( ! WIFEXITED(status) ) {
+		if ( WIFSIGNALED(status) ) {
+			if ( WTERMSIG(status)==SIGXCPU ) {
+				cpulimit_reached |= hard_timelimit;
+				warning("timelimit exceeded (hard cpu time)");
+			} else {
+				warning("command terminated with signal %d",WTERMSIG(status));
+			}
+			exitcode = 128+WTERMSIG(status);
+		} else
+		if ( WIFSTOPPED(status) ) {
+			warning("command stopped with signal %d",WSTOPSIG(status));
+			exitcode = 128+WSTOPSIG(status);
+		} else {
+			error(0,"command exit status unknown: %d",status);
+		}
+	} else {
+		exitcode = WEXITSTATUS(status);
+	}
+	return exitcode;
+}
+
+void finalize_cgroups_and_drop_root(double *cputime)
+{
+	check_remaining_procs();
+
+	if (is_cgroup_v2) {
+		output_cgroup_stats_v2(cputime);
+	} else {
+		output_cgroup_stats_v1(cputime);
+	}
+	cgroup_kill();
+	cgroup_delete();
+
+	/* Drop root before writing to output file(s). */
+	if ( setuid(getuid())!=0 ) error(errno,"dropping root privileges");
+}
+
+void write_solution_meta(int exitcode, double cputime,
+                         bool stdout_trunc, bool stderr_trunc,
+                         size_t stdin_bytes, size_t stdout_bytes, size_t stderr_bytes)
+{
+	output_exit_time(exitcode, cputime);
+
+	/* Check if the output stream was truncated. */
+	if ( limit_streamsize ) {
+		char str[32];
+		str[0] = 0;
+		char *ptr = str;
+		if ( stdout_trunc ) {
+			ptr = stpcpy(ptr,"stdout");
+		}
+		if ( stderr_trunc ) {
+			if ( ptr!=str ) ptr = stpcpy(ptr,",");
+			ptr = stpcpy(ptr,"stderr");
+		}
+		write_meta("output-truncated","%s",str);
+	}
+
+	write_meta("stdin-bytes", "%zu",stdin_bytes);
+	write_meta("stdout-bytes","%zu",stdout_bytes);
+	write_meta("stderr-bytes","%zu",stderr_bytes);
+
+	if ( outputmeta && fclose(metafile)!=0 ) {
+		error(errno,"closing file `%s'",metafilename);
+	}
+}
+
 int main(int argc, char **argv)
 {
 	int   ret;
 	regex_t userregex;
 	int   opt;
-	double tmpd;
 	size_t data_read[3];
 	size_t data_passed[3];
 	size_t total_data;
-	char str[256];
 
-	struct itimerval itimer;
 	struct sigaction sigact;
 
 	progname = argv[0];
@@ -1154,22 +1330,10 @@ int main(int argc, char **argv)
 			read_optarg_time("cputime",cputimelimit);
 			break;
 		case 'm': /* memsize option */
-			memsize = (rlim_t) read_optarg_int("memory limit",1,LONG_MAX);
-			/* Convert limit from kB to bytes and check for overflow */
-			if ( memsize!=(memsize*1024)/1024 ) {
-				memsize = RLIM_INFINITY;
-			} else {
-				memsize *= 1024;
-			}
+			memsize = (rlim_t) read_optarg_kb("memory limit", 1, (size_t)RLIM_INFINITY);
 			break;
 		case 'f': /* filesize option */
-			filesize = (rlim_t) read_optarg_int("filesize limit",1,LONG_MAX);
-			/* Convert limit from kB to bytes and check for overflow */
-			if ( filesize!=(filesize*1024)/1024 ) {
-				filesize = RLIM_INFINITY;
-			} else {
-				filesize *= 1024;
-			}
+			filesize = (rlim_t) read_optarg_kb("filesize limit", 1, (size_t)RLIM_INFINITY);
 			break;
 		case 'p': /* nproc option */
 			nproc = (rlim_t) read_optarg_int("process limit",1,LONG_MAX);
@@ -1190,13 +1354,7 @@ int main(int argc, char **argv)
 			break;
 		case 's': /* streamsize option */
 			limit_streamsize = 1;
-			streamsize = (size_t) read_optarg_int("streamsize limit",0,LONG_MAX);
-			/* Convert limit from kB to bytes and check for overflow */
-			if ( streamsize!=(streamsize*1024)/1024 ) {
-				streamsize = (size_t) LONG_MAX;
-			} else {
-				streamsize *= 1024;
-			}
+			streamsize = read_optarg_kb("streamsize limit", 0, (size_t)LONG_MAX);
 			break;
 		case 'E': /* environment option */
 			preserve_environment = 1;
@@ -1296,61 +1454,7 @@ int main(int argc, char **argv)
 		error(errno,"installing signal handler");
 	}
 
-	if ( cpuset!=nullptr && strlen(cpuset)>0 ) {
-		int ret = strtol(cpuset, &ptr, 10);
-		/* check if input is only a single integer */
-		if ( *ptr == '\0' ) {
-			/* check if we have enough cores available */
-			int nprocs = get_nprocs_conf();
-			if ( ret < 0 || ret >= nprocs ) {
-				error(0, "processor ID %d given as cpuset, but only %d cores configured",
-				      ret, nprocs);
-			}
-		}
-	}
-
-	/* Make libcgroup ready for use */
-	ret = cgroup_init();
-	if ( ret!=0 ) {
-		error(0,"libcgroup initialization failed: %s(%d)\n", cgroup_strerror(ret), ret);
-	}
-	/* Define the cgroup name that we will use and make sure it will
-	 * be unique. Note: group names must have slashes!
-	 */
-	if ( cpuset!=nullptr && strlen(cpuset)>0 ) {
-		strncpy(str, cpuset, 16);
-	} else {
-		str[0] = 0;
-	}
-	snprintf(cgroupname, 255, "domjudge/dj_cgroup_%d_%.16s_%d.%06d",
-	         getpid(), str, (int)progstarttime.tv_sec, (int)progstarttime.tv_usec);
-
-	cgroup_create();
-
-	if ( unshare(CLONE_FILES|CLONE_FS|CLONE_NEWIPC|CLONE_NEWNET|CLONE_NEWNS|CLONE_NEWUTS|CLONE_SYSVSEM)!=0 ) {
-		error(errno, "calling unshare");
-	}
-
-	/* Check if any Linux Out-Of-Memory killer adjustments have to
-	 * be made. The oom_adj or oom_score_adj is inherited by child
-	 * processes, and at least older versions of sshd seemed to set
-	 * it, leading to processes getting a timelimit instead of memory
-	 * exceeded, when running via SSH. */
-	FILE *fp = nullptr;
-	char *oom_path;
-	if ( !fp && (fp = fopen(OOM_PATH_NEW,"r+")) ) oom_path = strdup(OOM_PATH_NEW);
-	if ( !fp && (fp = fopen(OOM_PATH_OLD,"r+")) ) oom_path = strdup(OOM_PATH_OLD);
-	if ( fp!=nullptr ) {
-		if ( fscanf(fp,"%d",&ret)!=1 ) error(errno,"cannot read from `%s'",oom_path);
-		if ( ret<0 ) {
-			verbose("resetting `%s' from %d to %d",oom_path,ret,OOM_RESET_VALUE);
-			rewind(fp);
-			if ( fprintf(fp,"%d\n",OOM_RESET_VALUE)<=0 ) {
-				error(errno,"cannot write to `%s'",oom_path);
-			}
-		}
-		if ( fclose(fp)!=0 ) error(errno,"closing file `%s'",oom_path);
-	}
+	setup_sandbox_environment();
 
 	switch ( child_pid = fork() ) {
 	case -1: /* error */
@@ -1450,16 +1554,7 @@ int main(int argc, char **argv)
 				error(errno,"installing signal handler");
 			}
 
-			/* Trigger SIGALRM via setitimer:  */
-			itimer.it_interval.tv_sec  = 0;
-			itimer.it_interval.tv_usec = 0;
-			itimer.it_value.tv_sec  = (int) walltimelimit[1];
-			itimer.it_value.tv_usec = (int)(modf(walltimelimit[1],&tmpd) * 1E6);
-
-			if ( setitimer(ITIMER_REAL,&itimer,nullptr)!=0 ) {
-				error(errno,"setting timer");
-			}
-			verbose("setting hard wall-time limit to %.3f seconds",walltimelimit[1]);
+			arm_walltime_timer();
 		}
 
 		if ( times(&startticks)==(clock_t) -1 ) {
@@ -1535,80 +1630,18 @@ int main(int argc, char **argv)
 
 		if ( gettimeofday(&endtime,nullptr) ) error(errno,"getting time");
 
-		/* Test whether command has finished abnormally */
-		int exitcode = 0;
-		if ( ! WIFEXITED(status) ) {
-			if ( WIFSIGNALED(status) ) {
-				if ( WTERMSIG(status)==SIGXCPU ) {
-					cpulimit_reached |= hard_timelimit;
-					warning("timelimit exceeded (hard cpu time)");
-				} else {
-					warning("command terminated with signal %d",WTERMSIG(status));
-				}
-				exitcode = 128+WTERMSIG(status);
-			} else
-			if ( WIFSTOPPED(status) ) {
-				warning("command stopped with signal %d",WSTOPSIG(status));
-				exitcode = 128+WSTOPSIG(status);
-			} else {
-				error(0,"command exit status unknown: %d",status);
-			}
-		} else {
-			exitcode = WEXITSTATUS(status);
-		}
+		int exitcode = decode_child_status(status);
 		verbose("child exited with exit code %d", exitcode);
 
-		if ( use_walltime ) {
-			/* Disarm timer we set previously so if any of the
-			 * clean-up steps below are slow we are not mistaking
-			 * this for a wall-time timeout. */
-			itimer.it_interval.tv_sec  = 0;
-			itimer.it_interval.tv_usec = 0;
-			itimer.it_value.tv_sec  = 0;
-			itimer.it_value.tv_usec = 0;
-
-			if ( setitimer(ITIMER_REAL,&itimer,nullptr)!=0 ) {
-				error(errno,"disarming timer");
-			}
-		}
-
-		check_remaining_procs();
+		disarm_walltime_timer();
 
 		double cputime = -1;
-		if (is_cgroup_v2) {
-			output_cgroup_stats_v2(&cputime);
-		} else {
-			output_cgroup_stats_v1(&cputime);
-		}
-		cgroup_kill();
-		cgroup_delete();
+		finalize_cgroups_and_drop_root(&cputime);
 
-		/* Drop root before writing to output file(s). */
-		if ( setuid(getuid())!=0 ) error(errno,"dropping root privileges");
-
-		output_exit_time(exitcode, cputime);
-
-		/* Check if the output stream was truncated. */
-		if ( limit_streamsize ) {
-			str[0] = 0;
-			ptr = str;
-			if ( data_passed[1]<data_read[1] ) {
-				ptr = stpcpy(ptr,"stdout");
-			}
-			if ( data_passed[2]<data_read[2] ) {
-				if ( ptr!=str ) ptr = stpcpy(ptr,",");
-				ptr = stpcpy(ptr,"stderr");
-			}
-			write_meta("output-truncated","%s",str);
-		}
-
-		write_meta("stdin-bytes", "%zu",data_read[0]);
-		write_meta("stdout-bytes","%zu",data_read[1]);
-		write_meta("stderr-bytes","%zu",data_read[2]);
-
-		if ( outputmeta && fclose(metafile)!=0 ) {
-			error(errno,"closing file `%s'",metafilename);
-		}
+		write_solution_meta(exitcode, cputime,
+		                    data_passed[1] < data_read[1],
+		                    data_passed[2] < data_read[2],
+		                    data_read[0], data_read[1], data_read[2]);
 
 		/* Return the exitstatus of the command */
 		return exitcode;
