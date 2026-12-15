@@ -54,6 +54,7 @@ readonly class ProgramMetadata
         public string $stdoutBytes,
         public string $stderrBytes,
         public string $outputTruncated,
+        public ?int $signal = null,
     ) {
     }
 
@@ -72,7 +73,16 @@ readonly class ProgramMetadata
             stdoutBytes: $meta['stdout-bytes'],
             stderrBytes: $meta['stderr-bytes'],
             outputTruncated: $meta['output-truncated'] ?? '',
+            signal: isset($meta['signal']) ? (int)$meta['signal'] : null,
         );
+    }
+
+    /**
+     * Check if runguard itself was aborted by an external signal (not SIGALRM hard wall-time limit).
+     */
+    public function wasAbortedBySignal(): bool
+    {
+        return $this->signal !== null && $this->signal !== SIGALRM;
     }
 
     /**
@@ -106,7 +116,8 @@ readonly class ProgramMetadata
  *     exitcode: string, memory-bytes: string, time-used: string, bytes-transferred: string,
  *     stdin-bytes: string, stdout-bytes: string, stderr-bytes: string, cpu-time: string,
  *     sys-time: string, user-time: string, wall-time: string, total-duration-use: string,
- *     output-truncated?: string, time-result?: string, validator-exited-first?: string
+ *     output-truncated?: string, time-result?: string, validator-exited-first?: string,
+ *     signal?: string
  * }
  */
 readonly class CompareMetadata
@@ -114,6 +125,7 @@ readonly class CompareMetadata
     public function __construct(
         public string $exitcode,
         public bool   $validatorExitedFirst,
+        public ?int   $signal = null,
     ) {
     }
 
@@ -126,7 +138,16 @@ readonly class CompareMetadata
         return new self(
             exitcode: $meta['exitcode'],
             validatorExitedFirst: ($meta['validator-exited-first'] ?? '') === 'true',
+            signal: isset($meta['signal']) ? (int)$meta['signal'] : null,
         );
+    }
+
+    /**
+     * Check if runguard itself was aborted by an external signal (not SIGALRM hard wall-time limit).
+     */
+    public function wasAbortedBySignal(): bool
+    {
+        return $this->signal !== null && $this->signal !== SIGALRM;
     }
 }
 
@@ -170,7 +191,8 @@ readonly class VerdictInput
  * @phpstan-type MetaData_Generic array{
  *     exitcode: string, memory-bytes: string, time-used: string, time-result: string,
  *     output-truncated: string, stdin-bytes: string, stdout-bytes: string, stderr-bytes: string,
- *     cpu-time: string, sys-time: string, user-time: string, wall-time: string, entry_point?: string
+ *     cpu-time: string, sys-time: string, user-time: string, wall-time: string, entry_point?: string,
+ *     signal?: string
  * }
  * The MetaData_Error is defined as having only 1 key so we make sure PHPStan triggers us to always handle that key first and
  * in case the key is not set, overwrite with a @var to the correct shape MetaData_{Generic,Compare,Program}
@@ -239,15 +261,21 @@ class JudgeDaemon
     public function handleSignal(int $signal): void
     {
         logmsg(LOG_NOTICE, "Signal $signal received.");
-        if ($signal === SIGHUP) {
-            logmsg(LOG_NOTICE, "SIGHUP received, restarting.");
-            $this->exitsignalled = true;
-        } elseif ($signal === SIGUSR1) {
-            $this->gracefulexitsignalled = true;
-            logmsg(LOG_NOTICE, "SIGUSR1 received, finishing current judging and exiting.");
-        } else {
-            $this->exitsignalled = true;
-            logmsg(LOG_NOTICE, "Received signal, exiting.");
+        switch ($signal) {
+            case SIGHUP:
+            case SIGINT:
+            case SIGTERM:
+            case SIGUSR1:
+                $this->gracefulexitsignalled = true;
+                $this->exitsignalled = true;
+                logmsg(LOG_NOTICE, "Received signal $signal, finishing current judging and exiting.");
+                break;
+            case SIGQUIT:
+            default:
+                $this->gracefulexitsignalled = false;
+                $this->exitsignalled = true;
+                logmsg(LOG_NOTICE, "Received hard exit signal $signal, aborting current judging and exiting.");
+                break;
         }
     }
 
@@ -640,6 +668,9 @@ class JudgeDaemon
         file_put_contents($success_file, $expected_uuid_pid);
 
         // Check if we were interrupted while judging, if so, exit (to avoid sleeping)
+        if (function_exists('pcntl_signal_dispatch')) {
+            pcntl_signal_dispatch();
+        }
         if ($this->exitsignalled) {
             logmsg(LOG_NOTICE, "Received signal, exiting.");
             $this->closeCurlHandles();
@@ -1817,6 +1848,19 @@ class JudgeDaemon
         }
         /** @var MetaData_Generic $metadata */
 
+        if (isset($metadata['signal']) && (int)$metadata['signal'] !== SIGALRM) {
+            logmsg(LOG_WARNING, "Compilation for $judgeTask[submitid] aborted by signal $metadata[signal]; returning judging task.");
+            return false;
+        }
+
+        if (function_exists('pcntl_signal_dispatch')) {
+            pcntl_signal_dispatch();
+        }
+        if ($retval !== 0 && $this->exitsignalled) {
+            logmsg(LOG_WARNING, "Compilation for $judgeTask[submitid] interrupted while shutting down (exitcode $retval); returning judging task.");
+            return false;
+        }
+
         // What does the exitcode mean?
         if (!isset($this->EXITCODES[$retval])) {
             alert('error');
@@ -1914,6 +1958,13 @@ class JudgeDaemon
      */
     public function determineVerdict(VerdictInput $input): Verdict
     {
+        // If runguard itself was aborted by an external signal (not SIGALRM hard wall-time limit),
+        // treat the run as an internal error so the task is returned for rejudging rather than
+        // recording a false contestant error or disabling a compare/run script.
+        if ($input->programMeta->wasAbortedBySignal() || $input->compareMeta->wasAbortedBySignal()) {
+            return Verdict::INTERNAL_ERROR;
+        }
+
         // Check for compare script timeout first
         if ($input->compareTimedOut) {
             return Verdict::COMPARE_ERROR;
@@ -2371,6 +2422,12 @@ class JudgeDaemon
             );
             $verdict = $this->determineVerdict($verdictInput);
 
+            if ($programMeta->wasAbortedBySignal()) {
+                logmsg(LOG_WARNING, "Program runguard aborted by signal {$programMeta->signal}; returning judging task.");
+            } elseif ($compareMeta->wasAbortedBySignal()) {
+                logmsg(LOG_WARNING, "Compare runguard aborted by signal {$compareMeta->signal}; returning judging task.");
+            }
+
             // Log appropriate message based on verdict
             $verdictMessage = $this->getVerdictMessage($verdict, $programMeta, $compareMeta, $combined_run_compare, $filelimit);
             if ($verdictMessage !== null) {
@@ -2820,6 +2877,7 @@ class JudgeDaemon
                 pcntl_signal(SIGTERM, SIG_DFL);
                 pcntl_signal(SIGINT, SIG_DFL);
                 pcntl_signal(SIGHUP, SIG_DFL);
+                pcntl_signal(SIGQUIT, SIG_DFL);
                 pcntl_signal(SIGUSR1, SIG_DFL);
 
                 // The child should use its own curl handle to avoid issues with sharing handles
@@ -2921,6 +2979,7 @@ class JudgeDaemon
         pcntl_signal(SIGTERM, self::signalHandler(...));
         pcntl_signal(SIGINT, self::signalHandler(...));
         pcntl_signal(SIGHUP, self::signalHandler(...));
+        pcntl_signal(SIGQUIT, self::signalHandler(...));
         pcntl_signal(SIGUSR1, self::signalHandler(...));
     }
 }

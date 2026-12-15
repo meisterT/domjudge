@@ -313,4 +313,59 @@ class VerdictDeterminationTest extends TestCase
         $this->assertEquals(Verdict::WRONG_ANSWER, $verdict);
         $this->assertEquals('Wrong answer!', $this->callGetVerdictMessage($verdict, $input));
     }
+
+    public function testProgramRunguardAbortedBySigtermReturnsInternalError(): void
+    {
+        $input = $this->makeInput(
+            programMeta: ['exitcode' => '143', 'signal' => (string)SIGTERM],
+            compareExitcode: 43,
+        );
+        $verdict = $this->daemon->determineVerdict($input);
+        $this->assertEquals(Verdict::INTERNAL_ERROR, $verdict);
+        $this->assertNull($this->callGetVerdictMessage($verdict, $input));
+    }
+
+    public function testProgramRunguardSigalrmStillReturnsTimelimit(): void
+    {
+        $input = $this->makeInput(
+            programMeta: ['time-result' => 'hard-timelimit', 'exitcode' => '143', 'signal' => (string)SIGALRM],
+            compareExitcode: 43,
+        );
+        $verdict = $this->daemon->determineVerdict($input);
+        $this->assertEquals(Verdict::TIMELIMIT, $verdict);
+        $this->assertEquals('Timelimit exceeded.', $this->callGetVerdictMessage($verdict, $input));
+    }
+
+    public function testProgramRunguardAbortedBySigtermOverridesInteractiveValidatorExitedFirst(): void
+    {
+        $input = $this->makeInput(
+            programMeta: ['exitcode' => '143', 'signal' => (string)SIGTERM],
+            compareMeta: ['validator-exited-first' => 'true', 'exitcode' => '43'],
+            compareExitcode: 43,
+            combinedRunCompare: true,
+        );
+        $verdict = $this->daemon->determineVerdict($input);
+        $this->assertEquals(Verdict::INTERNAL_ERROR, $verdict);
+    }
+
+    public function testCompareRunguardAbortedBySigtermReturnsInternalError(): void
+    {
+        $input = $this->makeInput(
+            compareMeta: ['exitcode' => '143', 'signal' => (string)SIGTERM],
+            compareExitcode: 143,
+        );
+        $verdict = $this->daemon->determineVerdict($input);
+        $this->assertEquals(Verdict::INTERNAL_ERROR, $verdict);
+    }
+
+    public function testCompareRunguardSigalrmStillReturnsCompareError(): void
+    {
+        $input = $this->makeInput(
+            compareMeta: ['exitcode' => '143', 'signal' => (string)SIGALRM],
+            compareExitcode: 143,
+            compareTimedOut: true,
+        );
+        $verdict = $this->daemon->determineVerdict($input);
+        $this->assertEquals(Verdict::COMPARE_ERROR, $verdict);
+    }
 }
