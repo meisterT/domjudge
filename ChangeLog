@@ -2,55 +2,93 @@ DOMjudge Programming Contest Judging System
 
 Version 10.0.0DEV
 -----------------
- - Added support for IOI style partial scoring and optimization problems.
- - Removed support for multiple endpoints from judgedaemon.
- - Removed support for cgroup v1.
- - Various fixes to the Monaco submission comparison viewer.
- - Drop support for PHP 8.1, upgraded to Symfony 7.4.
- - Allow LaTeX inline math in clarifications.
- - Allow teams to be in more than one category and add more category types.
- - Do not expose internal IDs in interface or API anymore.
- - Make shadow mode a per contest setting.
- - Allow to specify whether to use internal or external judgings and runs in
-   shadow mode.
- - Use application/x-www-form-urlencoded instead of multipart/form-data for
-   API requests without file uploads to make them work with PUT/PATCH requests.
- - Removed email collection for selfregistered users.
- - Make penalty time a per contest setting.
- - Added `--with-instance-name` to configure, allowing multiple DOMjudge
-   installations to coexist on one host. It determines the webserver and
-   PHP-FPM configuration file names, the PHP-FPM pool and socket, the nginx
-   upstream, and the default database name and user. For in-place
-   (maintainer mode) installs it is derived from the directory name, so
-   that several checkouts or worktrees can each have their own
-   installation without any extra configuration. Linked git worktrees
-   reuse the database, admin and judgehost credentials of the main
-   checkout. A named instance gets an nginx server block and an Apache
-   VirtualHost for the host in its base URL; with Apache it is installed
-   as a site.
- - `etc/genrestapicredentials` now uses the configured base URL instead of
-   always writing `http://localhost/domjudge/api`.
- - The path prefix in the generated webserver configuration is now derived
-   from `--with-baseurl` instead of always being `/domjudge`. Installations
-   configured with a base URL without a path, e.g.
-   `--with-baseurl=https://example.org/`, now get a webserver configuration
-   serving DOMjudge from the root rather than from `/domjudge`.
- - API: allow updating users, teams, groups and organizations with `PUT`
-   (replaces the entity) and `PATCH` (updates only the given fields). `POST` to
-   teams and organizations no longer updates an existing entity. Groups now
-   accept `types`, `css_class` and `allow_password_change` in the API.
- - Configuration changes
-   - `show_balloons_postfreeze` configuration variable superseded by
-     `minimum_number_of_balloons` and `any_balloon_postfreeze`.
-   - `event_feed_format` configuration variable superseded by
-     `ccs_api_version`, which also applies to the API. It defaults to the
-     new `2026-01` version, which uses RELTIME for relative times;
-     installations that explicitly set the old variable keep that version.
-     Changing it converts the existing events to the new version, as does
-     `dj_setup_database upgrade` when the default changes. To do this from
-     the command line, use `webapp/bin/console domjudge:upgrade-events`.
- - Support the `brute_force` and `rejected` submission directories and
-   `submissions/submissions.yaml` from problem package format 2025-09.
+ - Breaking changes and upgrading:
+   - Dropped support for PHP 8.1 (now requires PHP 8.2+ and `bcmath`);
+     upgraded to Symfony 7.4.
+   - Removed support for cgroup v1 and multiple endpoints in judgedaemon.
+   - Configuration changes:
+     - `event_feed_format` replaced by `ccs_api_version` (defaults to
+       `2026-01`, using RELTIME; explicit old settings are preserved).
+       `dj_setup_database upgrade` or `webapp/bin/console
+       domjudge:upgrade-events` converts existing events.
+     - Shadow mode and penalty time are now per-contest settings.
+     - `show_balloons_postfreeze` replaced by `minimum_number_of_balloons`
+       and `any_balloon_postfreeze`.
+   - Internal database IDs are no longer exposed in the UI or API.
+   - `POST` to teams and organizations no longer updates existing entities;
+     use `PUT` or `PATCH` instead.
+   - Generated webserver configs derive their path prefix from
+     `--with-baseurl` instead of `/domjudge`, and `etc/genrestapicredentials`
+     uses the configured base URL.
+   - Removed email collection for self-registered users and the broken ICPC
+     CMS API import/standings integration.
+   - Problem ZIP export no longer writes legacy files or keys.
+ - Judging and scoring:
+   - Added support for IOI-style partial scoring and optimization problems,
+     including `@EXPECTED_SCORE@`, score-only validation, scoring heatmaps,
+     and shadow mode support.
+   - Significantly reduced per-testcase judging overhead in judgedaemon,
+     speeding up judging of problems with many test cases or passes.
+   - Added Go as a supported submission language.
+   - Improved multi-pass judging with per-pass results on the submission page
+     and max pass runtime reporting.
+   - Allowed choosing internal or external judgings and runs in shadow mode.
+   - Added options to enforce matching compiler/runner versions across
+     judgehosts, highlight mismatches on judgings, and clear stored versions.
+   - Added a prompt to rejudge submissions judged with an outdated
+     executable.
+   - Added automatic testcase cache cleanup under disk pressure and switched
+     CPU time and peak memory reporting to cgroups directly.
+ - UI/UX:
+   - Teams can submit code via an online editor and download all samples and
+     attachments as a single ZIP.
+   - Allowed teams to belong to multiple categories and added more category
+     types.
+   - Turned the jury index page into a dashboard and cleaned up entity
+     view/edit pages.
+   - Added browser notifications for judged submissions.
+   - Added LaTeX inline math support in clarifications.
+   - Added optional self-service password change per role and team category.
+   - Added optional submission rate limiting and a max clarification length.
+   - Added a balloon summary table with bulk mark-done and mark-undone.
+   - Added an on-demand judgehost timeline and last IP display on the
+     judgehosts page.
+   - Various smaller UI improvements and bugfixes (problemset charts, compact
+     testcase bars, shadow matrix, Monaco diff viewer, Shift-click selection).
+ - API and integration:
+   - Added CCS API `2026-01` support (simplified verdicts, clarification
+     recipient lists, problem limits, and scoreboard medals/scores).
+   - Added problem package format `2025-09` support (`submissions.yaml`,
+     `brute_force`/`rejected` directories, problem-level `languages`,
+     `.interaction` samples, `limits.time_limit`, and `validator_args`).
+   - Rewrote `export-contest` to produce full packages for `import-contest`,
+     which can now update existing contests.
+   - Added `PUT`/`PATCH` endpoints for users, teams, groups, and
+     organizations, plus endpoints for updating contests, exporting problem
+     ZIPs, `scoreboard.zip`/`results.tsv`, and marking balloons undone.
+   - Added JSON export for groups, organizations, teams, and accounts in the
+     jury UI, and split `contest.yaml`/`problems.yaml` export.
+   - Switched API requests without file uploads from `multipart/form-data` to
+     `application/x-www-form-urlencoded`.
+ - Security:
+   - Prevented runguard option injection via entry points and metadata
+     injection via compiler output; set `no_new_privs` in runguard.
+   - Fixed stored XSS in the scoreboard submissions modal and execution
+     metadata view, and enforced CSRF protection on jury forms.
+   - Fixed several authorization and information disclosure bugs across
+     judgements, frozen/unverified scores, clarifications, disabled problems,
+     and testdata edits.
+   - Blocked external/relative URL resources in clarifications and direct GET
+     access to `.php` files.
+   - Updated Symfony, Monaco editor, and other dependencies for security
+     fixes.
+ - Installation and operations:
+   - Improved scoreboard, event feed, and concurrent jury page performance,
+     and fixed database locking issues under newer MariaDB/MySQL defaults.
+   - Added `--with-instance-name` to configure so multiple DOMjudge installs
+     can coexist on one host.
+   - Added rootless `podman compose` support, custom chroot keyring/mount
+     options, and systemd sandboxing checks.
 
 Version 9.0.0 - 5 October 2025
 ------------------------------
