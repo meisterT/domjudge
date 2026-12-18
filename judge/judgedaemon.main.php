@@ -2082,6 +2082,12 @@ class JudgeDaemon
                     logmsg(LOG_WARNING, "Could not create '$file'.");
                     return Verdict::INTERNAL_ERROR;
                 }
+                // Restrict to 0600 so domjudge-run cannot read metadata or
+                // interactive validator stderr (runguard.err) inside the chroot.
+                if (!chmod($file, 0600)) {
+                    logmsg(LOG_WARNING, "Could not chmod '$file' to 0600.");
+                    return Verdict::INTERNAL_ERROR;
+                }
             }
 
             logmsg(LOG_DEBUG, "setting up testing (chroot) environment");

@@ -324,7 +324,10 @@ class TestcaseRunInternalTest extends TestCase
         return $this->createTestFile($name, implode("\n", $lines) . "\n");
     }
 
-    private function createInspectRunScript(string $name, string $observedFile, string $statTarget, int $exitCode = 0): string
+    /**
+     * @param string|list<string> $statTarget
+     */
+    private function createInspectRunScript(string $name, string $observedFile, string|array $statTarget, int $exitCode = 0): string
     {
         $programMeta = $this->createMetaFile($name . '.program.meta', [
             'exitcode' => 0,
@@ -338,9 +341,10 @@ class TestcaseRunInternalTest extends TestCase
         $compareMeta = $this->createMetaFile($name . '.compare.meta', [
             'exitcode' => 42,
         ]);
+        $targets = implode(' ', array_map('escapeshellarg', (array)$statTarget));
 
         return $this->createExecutable($name, implode("\n", [
-            "stat -c '%a' " . escapeshellarg($statTarget) . ' > ' . escapeshellarg($observedFile),
+            "stat -c '%a' $targets > " . escapeshellarg($observedFile),
             'cp ' . escapeshellarg($programMeta) . ' program.meta',
             'cp ' . escapeshellarg($compareMeta) . ' compare.meta',
             "exit $exitCode",
@@ -486,5 +490,62 @@ class TestcaseRunInternalTest extends TestCase
         chmod($passdir, 0755);
         clearstatcache(true);
         $this->assertSame($expectedPostPerms, fileperms($passdir . '/feedback') & 0777);
+    }
+
+    /**
+     * @return array<string, array{0: bool}>
+     */
+    public static function interactiveModeProvider(): array
+    {
+        return [
+            'non-interactive' => [false],
+            'interactive' => [true],
+        ];
+    }
+
+    /**
+     * @dataProvider interactiveModeProvider
+     */
+    public function testRestrictsMetadataAndOutputFilePermissionsDuringRun(bool $interactive): void
+    {
+        $files = [
+            'system.out',
+            'program.out',
+            'program.err',
+            'program.meta',
+            'runguard.err',
+            'compare.meta',
+            'compare.err',
+        ];
+        $input = $this->createTestFile('input.in', 'secret input');
+        $output = $this->createTestFile('output.ans', 'expected output');
+        $passdir = $this->createNestedPassDir();
+        $observed = $this->tempDir . '/observed_metadata.txt';
+        $run = $this->createInspectRunScript('run_metadata.sh', $observed, $files, $interactive ? 42 : 0);
+        $compare = $interactive ? '' : $this->createExecutable('compare.sh');
+
+        $result = null;
+        $invoke = function () use (&$result, $input, $output, $passdir, $run, $interactive, $compare): void {
+            $result = $this->callTestcaseRunInternal(
+                $input,
+                $output,
+                $this->defaultTimelimit(),
+                $passdir,
+                $run,
+                $interactive,
+                $compare,
+                null
+            );
+        };
+        if ($interactive) {
+            $this->withDummyRunpipe($invoke);
+            $this->assertEquals(Verdict::CORRECT, $result);
+        } else {
+            $invoke();
+        }
+
+        $this->assertFileExists($observed);
+        $modes = explode("\n", trim((string)file_get_contents($observed)));
+        $this->assertSame(array_fill(0, count($files), '600'), $modes);
     }
 }
