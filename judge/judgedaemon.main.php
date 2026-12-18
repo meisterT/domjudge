@@ -189,6 +189,10 @@ class JudgeDaemon
 
     private const EXTERNAL_IDENTIFIER_REGEX = '/^[a-zA-Z0-9_.-]+$/';
 
+    // Matches DECIMAL(32, 9) on judging_run.score (23 integer digits + 9 fractional).
+    private const SCORE_SCALE = 9;
+    private const MAX_SCORE_INT_DIGITS = 23;
+
     private static ?JudgeDaemon $instance = null;
 
     /**
@@ -2461,6 +2465,51 @@ class JudgeDaemon
     }
 
     /**
+     * Normalize scientific notation (e.g. "1e-3") to fixed-point decimal,
+     * since bccomp does not accept scientific notation.
+     * See: https://github.com/php/php-src/issues/17876
+     *
+     * Shifts the decimal point directly instead of calling bcpow(), returning
+     * null if the value exceeds MAX_SCORE_INT_DIGITS integer digits.
+     */
+    private function normalizeScore(string $scoreValue): ?string
+    {
+        if (!preg_match('/^([+-]?)(?=\.?\d)(\d*)(?:\.(\d*))?[eE]([+-]?\d+)$/', $scoreValue, $m)) {
+            return $scoreValue;
+        }
+
+        $sign = $m[1] === '-' ? '-' : '';
+        $intPart = $m[2];
+        $fracPart = $m[3];
+        $digits = ltrim($intPart . $fracPart, '0');
+        if ($digits === '') {
+            return '0.' . str_repeat('0', self::SCORE_SCALE);
+        }
+
+        // Position of the decimal point relative to the first non-zero digit.
+        $leadingZeros = strlen($intPart) + strlen($fracPart) - strlen($digits);
+        $decimalPos = strlen($intPart) - $leadingZeros + (int)$m[4];
+
+        if ($decimalPos > self::MAX_SCORE_INT_DIGITS) {
+            return null;
+        }
+        if ($decimalPos <= -self::SCORE_SCALE) {
+            return '0.' . str_repeat('0', self::SCORE_SCALE);
+        }
+
+        $decimalPos = (int)$decimalPos;
+        if ($decimalPos > 0) {
+            $int = str_pad(substr($digits, 0, $decimalPos), $decimalPos, '0');
+            $frac = str_pad(substr($digits, $decimalPos, self::SCORE_SCALE), self::SCORE_SCALE, '0');
+        } else {
+            $int = '0';
+            $frac = str_pad(substr(str_repeat('0', -$decimalPos) . $digits, 0, self::SCORE_SCALE), self::SCORE_SCALE, '0');
+        }
+
+        return $sign . $int . '.' . $frac;
+    }
+
+    /**
      * @param JudgeTask $judgeTask
      * @param RunConfig $run_config
      * @param CompareConfig $compare_config
@@ -2666,36 +2715,30 @@ class JudgeDaemon
 
             $score = "";
             if (file_exists($passdir . '/feedback/score.txt')) {
-                $scoreValue = trim(dj_file_get_contents($passdir . '/feedback/score.txt'));
+                $scoreValue = trim(dj_file_get_contents($passdir . '/feedback/score.txt', 1024));
                 if ($scoreValue === '') {
                     $scoreValue = '0';
                 }
+                $scoreError = null;
                 if (!is_numeric($scoreValue)) {
-                    $description = sprintf(
-                        "compare script %s produced invalid (non-numeric) score: '%s'",
-                        $judgeTask['compare_script_id'],
-                        substr($scoreValue, 0, 100)
-                    );
-                    logmsg(LOG_ERR, $description);
-                    $this->disable('compare_script', 'compare_script_id', $judgeTask['compare_script_id'], $description, $judgeTask['judgetaskid']);
-                    return false;
-                }
-                // Normalize scientific notation (e.g. "1e-3") to fixed-point
-                // decimal, since bccomp does not accept scientific notation.
-                // See: https://github.com/php/php-src/issues/17876
-                if (preg_match('/^([+-]?\d+\.?\d*)[eE]([+-]?\d+)$/', $scoreValue, $m)) {
-                    $exp = (int)$m[2];
-                    if ($exp >= 0) {
-                        $scoreValue = bcmul($m[1], bcpow('10', (string)$exp), 9);
+                    $scoreError = 'invalid (non-numeric)';
+                } else {
+                    $normalizedScore = $this->normalizeScore($scoreValue);
+                    if ($normalizedScore === null) {
+                        $scoreError = 'out-of-range';
                     } else {
-                        $scoreValue = bcdiv($m[1], bcpow('10', (string)abs($exp)), 9);
+                        $scoreValue = $normalizedScore;
+                        if (bccomp($scoreValue, '0', self::SCORE_SCALE) < 0) {
+                            $scoreError = 'negative';
+                        }
                     }
                 }
-                if (bccomp($scoreValue, '0', 9) < 0) {
+                if ($scoreError !== null) {
                     $description = sprintf(
-                        "compare script %s produced negative score: '%s'",
+                        "compare script %s produced %s score: '%s'",
                         $judgeTask['compare_script_id'],
-                        $scoreValue
+                        $scoreError,
+                        substr($scoreValue, 0, 100)
                     );
                     logmsg(LOG_ERR, $description);
                     $this->disable('compare_script', 'compare_script_id', $judgeTask['compare_script_id'], $description, $judgeTask['judgetaskid']);
