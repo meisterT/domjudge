@@ -2048,8 +2048,10 @@ class JudgeDaemon
                 logmsg(LOG_WARNING, "Could not chdir to '$realWorkdir'.");
                 return Verdict::INTERNAL_ERROR;
             }
-            if (!chmod($realWorkdir, 0755)) {
-                logmsg(LOG_WARNING, "Could not chmod '$realWorkdir' to 0755.");
+            // Allow traverse (0711) so domjudge-run can enter execdir/ and write_tmp/
+            // without being able to list the pass directory inside the chroot.
+            if (!chmod($realWorkdir, 0711)) {
+                logmsg(LOG_WARNING, "Could not chmod '$realWorkdir' to 0711.");
                 return Verdict::INTERNAL_ERROR;
             }
 
@@ -2559,7 +2561,7 @@ class JudgeDaemon
             }
 
             $passdir = $testcasedir . '/' . $passCnt;
-            mkdir($passdir, 0755, true);
+            mkdir($passdir, 0700, true);
 
             // In multi-pass problems, all files in the feedback directory
             // are guaranteed to persist between passes, except `nextpass.in`.

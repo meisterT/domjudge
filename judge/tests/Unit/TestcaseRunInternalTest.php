@@ -487,4 +487,54 @@ class TestcaseRunInternalTest extends TestCase
         clearstatcache(true);
         $this->assertSame($expectedPostPerms, fileperms($passdir . '/feedback') & 0777);
     }
+
+    /**
+     * @return array<string, array{0: bool}>
+     */
+    public static function interactiveModeProvider(): array
+    {
+        return [
+            'non-interactive' => [false],
+            'interactive' => [true],
+        ];
+    }
+
+    /**
+     * @dataProvider interactiveModeProvider
+     */
+    public function testRestrictsPassdirPermissionsDuringRun(bool $interactive): void
+    {
+        $input = $this->createTestFile('input.in', 'secret input');
+        $output = $this->createTestFile('output.ans', 'expected output');
+        $passdir = $this->createNestedPassDir();
+        $observed = $this->tempDir . '/observed_passdir.txt';
+        $run = $this->createInspectRunScript('run_passdir.sh', $observed, '.', $interactive ? 42 : 0);
+        $compare = $interactive ? '' : $this->createExecutable('compare.sh');
+
+        $result = null;
+        $invoke = function () use (&$result, $input, $output, $passdir, $run, $interactive, $compare): void {
+            $result = $this->callTestcaseRunInternal(
+                $input,
+                $output,
+                $this->defaultTimelimit(),
+                $passdir,
+                $run,
+                $interactive,
+                $compare,
+                null
+            );
+        };
+        if ($interactive) {
+            $this->withDummyRunpipe($invoke);
+            $this->assertEquals(Verdict::CORRECT, $result);
+        } else {
+            $invoke();
+        }
+
+        $this->assertFileExists($observed);
+        $this->assertSame('711', trim((string)file_get_contents($observed)));
+
+        clearstatcache(true);
+        $this->assertSame(0700, fileperms($passdir) & 0777);
+    }
 }
