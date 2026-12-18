@@ -1398,10 +1398,8 @@ class JudgeDaemon
                     $do_compile = false;
                 } else {
                     // detect lang and write build file
-                    $buildscript = "#!/bin/sh\n\n";
                     $execlang = false;
-                    $source = "";
-                    $unescapedSource = "";
+                    $sourceFile = "";
                     foreach ($this->langexts as $lang => $langext) {
                         if (($handle = opendir($execbuilddir)) === false) {
                             $this->disable('judgehost', 'hostname', $this->myhost, "Could not open $execbuilddir");
@@ -1410,8 +1408,7 @@ class JudgeDaemon
                             $ext = pathinfo($file, PATHINFO_EXTENSION);
                             if (in_array($ext, $langext)) {
                                 $execlang = $lang;
-                                $unescapedSource = $file;
-                                $source = dj_escapeshellarg($unescapedSource);
+                                $sourceFile = $file;
                                 break;
                             }
                         }
@@ -1423,30 +1420,9 @@ class JudgeDaemon
                     if ($execlang === false) {
                         return [null, "executable must either provide an executable file named 'build' or a C/C++/Java or Python file.", null];
                     }
-                    switch ($execlang) {
-                        case 'c':
-                            $buildscript .= "gcc -Wall -O2 -std=gnu11 $source -o run -lm\n";
-                            break;
-                        case 'cpp':
-                            $buildscript .= "g++ -Wall -O2 -std=gnu++20 $source -o run\n";
-                            break;
-                        case 'java':
-                            $buildscript .= "javac -cp . -d . $source\n";
-                            $buildscript .= "echo '#!/bin/sh' > run\n";
-                            // no main class detection here
-                            $buildscript .= "echo 'COMPARE_DIR=\$(dirname \"\$0\")' >> run\n";
-                            $mainClass = basename($unescapedSource, '.java');
-                            // Note: since the $@ is within single quotes, we do not need to double escape it.
-                            $buildscript .= "echo 'java -cp \"\$COMPARE_DIR\" $mainClass \"\$@\"' >> run\n";
-                            $buildscript .= "chmod +x run\n";
-                            break;
-                        case 'py':
-                            $buildscript .= "echo '#!/bin/sh' > run\n";
-                            $buildscript .= "echo 'COMPARE_DIR=\$(dirname \"\$0\")' >> run\n";
-                            // Note: since the $@ is within single quotes, we do not need to double escape it.
-                            $buildscript .= "echo 'python3 \"\$COMPARE_DIR/$source\" \"\$@\"' >> run\n";
-                            $buildscript .= "chmod +x run\n";
-                            break;
+                    $buildscript = $this->generateExecutableBuildScript($execlang, $sourceFile);
+                    if ($buildscript === null) {
+                        return [null, "Invalid Java main class name derived from '$sourceFile'.", null];
                     }
                     if (file_put_contents($execbuildpath, $buildscript) === false) {
                         $this->disable('judgehost', 'hostname', $this->myhost, "Could not write file 'build' in $execbuilddir");
@@ -1497,6 +1473,40 @@ class JudgeDaemon
         }
 
         return [$execrunpath, null, null];
+    }
+
+    private function generateExecutableBuildScript(string $execlang, string $sourceFile): ?string
+    {
+        $buildscript = "#!/bin/sh\n\n";
+        // Prefix './' so compilers never interpret filenames starting with '-' or '@' as options/argfiles.
+        $sourcePath = dj_escapeshellarg("./$sourceFile");
+        switch ($execlang) {
+            case 'c':
+                $buildscript .= "gcc -Wall -O2 -std=gnu11 $sourcePath -o run -lm\n";
+                break;
+            case 'cpp':
+                $buildscript .= "g++ -Wall -O2 -std=gnu++20 $sourcePath -o run\n";
+                break;
+            case 'java':
+                $rawMainClass = basename($sourceFile, '.java');
+                if (str_starts_with($rawMainClass, '-') || str_starts_with($rawMainClass, '@')) {
+                    return null;
+                }
+                $buildscript .= "javac -cp . -d . $sourcePath\n";
+                // no main class detection here
+                $mainClass = dj_escapeshellarg($rawMainClass);
+                $runscript = "#!/bin/sh\nCOMPARE_DIR=\$(dirname \"\$0\")\njava -cp \"\$COMPARE_DIR\" $mainClass \"\$@\"\n";
+                $buildscript .= "printf '%s' " . dj_escapeshellarg($runscript) . " > run\n";
+                $buildscript .= "chmod +x run\n";
+                break;
+            case 'py':
+                $source = dj_escapeshellarg($sourceFile);
+                $runscript = "#!/bin/sh\nCOMPARE_DIR=\$(dirname \"\$0\")\npython3 \"\$COMPARE_DIR/\"$source \"\$@\"\n";
+                $buildscript .= "printf '%s' " . dj_escapeshellarg($runscript) . " > run\n";
+                $buildscript .= "chmod +x run\n";
+                break;
+        }
+        return $buildscript;
     }
 
     private function registerJudgehost(): void
