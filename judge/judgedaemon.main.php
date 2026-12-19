@@ -751,6 +751,15 @@ while (true) {
                     "🗑 Low on diskspace, cleaning up (" . count($candidateDirs) . " potential candidates).");
                 $cnt = 0;
                 foreach ($candidateDirs as $d) {
+                    if ($lastWorkdir !== null && dirname($lastWorkdir) === $d) {
+                        $unmounted = cleanup_judging($lastWorkdir);
+                        $lastWorkdir = null;
+                        @chdir($workdirpath);
+                        if (!$unmounted) {
+                            logmsg(LOG_WARNING, "  - skipping $d: chroot unmount failed.");
+                            continue;
+                        }
+                    }
                     $cnt++;
                     logmsg(LOG_INFO, "  - deleting $d");
                     system('rm -rf ' . dj_escapeshellarg($d), $retval);
@@ -1098,7 +1107,7 @@ function read_metadata(string $filename): ?array
     return $res;
 }
 
-function cleanup_judging(string $workdir) : void
+function cleanup_judging(string $workdir) : bool
 {
     global $myhost;
     // revoke readablity for domjudge-run user to this workdir
@@ -1114,6 +1123,7 @@ function cleanup_judging(string $workdir) : void
         // compile/test-run cycle, we don't know whether we're in one here,
         // and worst case, the chroot script will fail the next time when
         // starting.
+        return false;
     }
 
     // Evict all contents of the workdir from the kernel fs cache
@@ -1121,6 +1131,8 @@ function cleanup_judging(string $workdir) : void
     if ($retval!==0) {
         warning("evict script exited with exitcode $retval");
     }
+
+    return true;
 }
 
 function compile(
