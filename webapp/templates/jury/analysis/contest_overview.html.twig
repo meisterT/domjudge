@@ -7,6 +7,7 @@
 <link rel="stylesheet" href="{{ asset('css/nv.d3.min.css') }}">
 <script src="{{ asset('js/d3.min.js') }}"></script>
 <script src="{{ asset('js/nv.d3.min.js') }}"></script>
+<script src="{{ asset('js/charts.js') }}"></script>
 <script src="{{ asset('js/FileSaver.min.js') }}"></script>
 <style>
 .card-body.tablecard{
@@ -209,57 +210,19 @@ $(function() {
 {% endblock %}
 
 {% block extrafooter %}
+<script id="contest-overview-data" type="application/json">{{ chartData | jsonHex }}</script>
 <script>
-{%
-set colors = {
-  'correct':        '#01df01',
-  'wrong-answer':   'red',
-  'timelimit':      'orange',
-  'run-error':      '#ff3399',
-  'compiler-error': 'grey',
-  'no-output':      'purple',
-  'frozen':         'blue',
-  'output-limit':   'black',
-}
-%}
-
+$(function() {
+const data = JSON.parse(document.getElementById('contest-overview-data').textContent);
 
 //////////////////////////////////////
 // Results by language
 // bar graph, x axis is language, y axis is # of solutions
-// mutlibar, one for attempts, one for solutions
-var language_stats = [
-  {
-    key: "Attempted",
-    color: 'red',
-    values: [
-      {% for lang,count in misc.language_stats.total_submissions %}
-        {
-          "label" : "{{ lang }}",
-          "value" : {{ count }},
-        },
-      {% endfor %}
-    ]
-  },
-  {
-    key: "Accepted",
-    color: 'green',
-    values: [
-      {% for lang,count in misc.language_stats.total_solutions %}
-        {
-          "label" : "{{ lang }}",
-          "value" : {{ count }},
-        },
-      {% endfor %}
-    ]
-  }
-];
+// multibar, one for attempts, one for solutions
 nv.addGraph(function() {
   var chart = nv.models.multiBarChart()
       .x(function(d) { return d.label })
       .y(function(d) { return d.value })
-      // .valueFormat(d3.format('.0f'))
-      // .staggerLabels(run_max_times[0].values.length > 2)
       .showControls(false)
       .reduceXTicks(false)
       .margin({bottom: 90})
@@ -270,49 +233,20 @@ nv.addGraph(function() {
     .axisLabel('# of Submissions');
   chart.xAxis.axisLabel("Language");
   d3.select('#graph_languages svg')
-      .datum(language_stats)
+      .datum(data.languageStats)
       .call(chart);
   nv.utils.windowResize(chart.update);
   return chart;
 });
 
-
 //////////////////////////////////////
 // Results by problem
 // Graph, multibar chart, x axis is problem id/shortname, y axis is # of teams
 // one bar for #teams attempted(red), second bar for solved(green)
-var problem_stats = [
-  {
-    key: "Attempted",
-    color: 'red',
-    values: [
-      {% for prob in problems %}
-        {
-          "label" : "{{ prob.shortname }}",
-          "value" : {{ misc.problem_stats.teams_attempted[prob.externalId] | default([]) | length }},
-        },
-      {% endfor %}
-    ]
-  },
-  {
-    key: "Accepted",
-    color: 'green',
-    values: [
-      {% for prob in problems %}
-        {
-          "label" : "{{ prob.shortname }}",
-          "value" : {{ misc.problem_stats.teams_solved[prob.externalid] | default([]) | length }},
-        },
-      {% endfor %}
-    ]
-  }
-];
 nv.addGraph(function() {
   var chart = nv.models.multiBarChart()
       .x(function(d) { return d.label })
       .y(function(d) { return d.value })
-      // .valueFormat(d3.format('.0f'))
-      // .staggerLabels(run_max_times[0].values.length > 2)
       .showControls(false)
       .reduceXTicks(false)
       .margin({bottom: 90})
@@ -323,7 +257,7 @@ nv.addGraph(function() {
     .axisLabel('# of Teams');
   chart.xAxis.axisLabel("Problem");
   d3.select('#graph_problems svg')
-      .datum(problem_stats)
+      .datum(data.problemStats)
       .call(chart);
   // Hide bars with 0 height after rendering
   chart.dispatch.on('renderEnd', function() {
@@ -340,28 +274,8 @@ nv.addGraph(function() {
 
 //////////////////////////////////////
 // Submissions over time
-
-const submission_stats = [
-  {% for result in ['correct', 'wrong-answer', 'timelimit', 'run-error', 'compiler-error', 'no-output'] %}
-  {
-    key: "{{ result }}",
-    color: "{{ colors[result] }}",
-    values: []
-  },
-  {% endfor %}
-];
-const contest_start_time = {{ current_contest.starttime }};
-const contest_duration_seconds = {{ (current_contest.endtime - current_contest.starttime) | round(0, 'ceil') }};
-const submissions = [
-  {% for submission in submissions %}
-  {
-    result: "{{ submission.result }}",
-    submittime: {{ submission.submittime }},
-  }{{ loop.last ? '' : ',' }}
-  {% endfor %}
-];
-createSubmissionGraph(submission_stats, contest_start_time, contest_duration_seconds, submissions);
-
+createSubmissionGraph(data.submissionStats, data.contestStartTime, data.contestDurationSeconds, data.submissions);
+});
 </script>
 {% include 'jury/analysis/download_graphs.html.twig' %}
 {% endblock %}

@@ -10,6 +10,7 @@ use App\Entity\Submission;
 use App\Entity\Team;
 use App\Service\DOMJudgeService;
 use App\Service\StatisticsService;
+use App\Twig\TwigExtension;
 use Doctrine\ORM\EntityManagerInterface;
 use Symfony\Bridge\Doctrine\Attribute\MapEntity;
 use Symfony\Bundle\FrameworkBundle\Controller\AbstractController;
@@ -22,10 +23,32 @@ use Symfony\Component\Security\Http\Attribute\IsGranted;
 #[Route(path: '/jury/analysis')]
 class AnalysisController extends AbstractController
 {
+    private const RESULT_COLORS = [
+        'correct'        => '#01df01',
+        'wrong-answer'   => 'red',
+        'timelimit'      => 'orange',
+        'run-error'      => '#ff3399',
+        'compiler-error' => 'grey',
+        'no-output'      => 'purple',
+        'frozen'         => 'blue',
+        'output-limit'   => 'black',
+        'aborted'        => 'maroon',
+    ];
+
+    private const SUBMISSION_RESULT_ORDER = [
+        'correct',
+        'wrong-answer',
+        'timelimit',
+        'run-error',
+        'compiler-error',
+        'no-output',
+    ];
+
     public function __construct(
         private readonly DOMJudgeService $dj,
         private readonly StatisticsService $stats,
-        private readonly EntityManagerInterface $em
+        private readonly EntityManagerInterface $em,
+        private readonly TwigExtension $twigExtension,
     ) {}
 
     #[Route(path: '', name: 'analysis_index')]
@@ -68,6 +91,43 @@ class AnalysisController extends AbstractController
             ->orderBy('timediff', 'DESC')
             ->getQuery()->getResult();
 
+        $langAttempted = [];
+        foreach ($misc['language_stats']['total_submissions'] as $lang => $count) {
+            $langAttempted[] = ['label' => $lang, 'value' => $count];
+        }
+        $langAccepted = [];
+        foreach ($misc['language_stats']['total_solutions'] as $lang => $count) {
+            $langAccepted[] = ['label' => $lang, 'value' => $count];
+        }
+        $probAttempted = [];
+        $probAccepted = [];
+        foreach ($problems as $prob) {
+            $externalId = $prob->getExternalId();
+            $probAttempted[] = [
+                'label' => $prob->getShortname(),
+                'value' => count($misc['problem_stats']['teams_attempted'][$externalId] ?? []),
+            ];
+            $probAccepted[] = [
+                'label' => $prob->getShortname(),
+                'value' => count($misc['problem_stats']['teams_solved'][$externalId] ?? []),
+            ];
+        }
+        $submissionStats = [];
+        foreach (self::SUBMISSION_RESULT_ORDER as $result) {
+            $submissionStats[] = [
+                'key' => $result,
+                'color' => self::RESULT_COLORS[$result],
+                'values' => [],
+            ];
+        }
+        $submissionItems = [];
+        foreach ($misc['submissions'] as $submission) {
+            $submissionItems[] = [
+                'result' => $submission->getResult(),
+                'submittime' => $submission->getSubmittime(),
+            ];
+        }
+
         return $this->render('jury/analysis/contest_overview.html.twig', [
             'contest' => $contest,
             'problems' => $problems,
@@ -81,6 +141,20 @@ class AnalysisController extends AbstractController
             'misc' => $misc,
             'filters' => StatisticsService::FILTERS,
             'view' => $view,
+            'chartData' => [
+                'languageStats' => [
+                    ['key' => 'Attempted', 'color' => 'red', 'values' => $langAttempted],
+                    ['key' => 'Accepted', 'color' => 'green', 'values' => $langAccepted],
+                ],
+                'problemStats' => [
+                    ['key' => 'Attempted', 'color' => 'red', 'values' => $probAttempted],
+                    ['key' => 'Accepted', 'color' => 'green', 'values' => $probAccepted],
+                ],
+                'submissionStats' => $submissionStats,
+                'contestStartTime' => $contest->getStarttime(),
+                'contestDurationSeconds' => (int)ceil($contest->getEndtime() - $contest->getStarttime()),
+                'submissions' => $submissionItems,
+            ],
         ]);
     }
 
@@ -98,9 +172,74 @@ class AnalysisController extends AbstractController
             ]);
         }
 
-        return $this->render('jury/analysis/team.html.twig',
-            $this->stats->getTeamStats($contest, $team)
-        );
+        $stats = $this->stats->getTeamStats($contest, $team);
+
+        $problemCharts = [];
+        foreach ($stats['problems'] as $problem) {
+            $values = [];
+            foreach ($stats['judgings'] as $j) {
+                if (!$j->getResult() || $j->getSubmission()->getProblem() !== $problem) {
+                    continue;
+                }
+                $submission = $j->getSubmission();
+                $firstFile = $submission->getFiles()->first();
+                $values[] = [
+                    'id' => $j->getJudgingid(),
+                    'label' => 'j' . $j->getJudgingid(),
+                    'value' => $j->getMaxRuntime(),
+                    'valid' => $j->getValid(),
+                    'submittime' => $this->twigExtension->printtime($submission->getSubmittime(), null, $submission->getContest()),
+                    'color' => self::RESULT_COLORS[$j->getResult()] ?? 'grey',
+                    'firstfile' => $firstFile ? $firstFile->getFilename() : '',
+                ];
+            }
+            $problemCharts[] = [
+                'probid' => $problem->getProbid(),
+                'timelimit' => $problem->getTimelimit(),
+                'values' => $values,
+            ];
+        }
+
+        $judgingResults = [];
+        foreach ($stats['results'] as $result => $count) {
+            $judgingResults[] = [
+                'label' => $result,
+                'value' => $count,
+                'color' => self::RESULT_COLORS[$result] ?? 'grey',
+            ];
+        }
+
+        $submissionStats = [];
+        foreach (self::SUBMISSION_RESULT_ORDER as $result) {
+            // TODO: make sure these are actually ordered by submittime and in the same contest.
+            $points = [[0, 0]];
+            $count = 0;
+            foreach ($stats['submissions'] as $submission) {
+                if (!$submission->getResult()) {
+                    continue;
+                }
+                if ($submission->getResult() === $result) {
+                    $count++;
+                }
+                $points[] = [($submission->getSubmittime() - $contest->getStarttime()) / 60.0, $count];
+            }
+            $submissionStats[] = [
+                'key' => $result,
+                'color' => self::RESULT_COLORS[$result],
+                'values' => $points,
+            ];
+        }
+
+        $stats['chartData'] = [
+            'problems' => $problemCharts,
+            'judgingUrlTemplate' => $this->generateUrl('jury_submission_by_judging', ['jid' => '_JUDGING_ID_']),
+            'judgingResults' => $judgingResults,
+            'submissionStats' => $submissionStats,
+            'contestDurationMinutes' => ($contest->getEndtime() - $contest->getStarttime()) / 60,
+            'submissionsCount' => count($stats['submissions']),
+        ];
+
+        return $this->render('jury/analysis/team.html.twig', $stats);
     }
 
     #[Route(path: '/problem/{probid}', name: 'analysis_problem')]
@@ -122,9 +261,61 @@ class AnalysisController extends AbstractController
         $filterKeys = array_keys(StatisticsService::FILTERS);
         $view = $view ?: reset($filterKeys);
 
-        return $this->render('jury/analysis/problem.html.twig',
-            $this->stats->getProblemStats($contest, $problem, $view)
-        );
+        $stats = $this->stats->getProblemStats($contest, $problem, $view);
+
+        $runMaxTimes = [];
+        foreach ($stats['judgings'] as $j) {
+            $submission = $j->getSubmission();
+            $firstFile = $submission->getFiles()->first();
+            $runMaxTimes[] = [
+                'id' => $j->getJudgingid(),
+                'label' => 'j' . $j->getJudgingid(),
+                'value' => $j->getMaxRuntime(),
+                'team' => $submission->getTeam()->getName(),
+                'submittime' => $this->twigExtension->printtime($submission->getSubmittime(), null, $submission->getContest()),
+                'color' => self::RESULT_COLORS[$j->getResult()] ?? 'grey',
+                'firstfile' => $firstFile ? $firstFile->getFilename() : '',
+            ];
+        }
+
+        $judgingResults = [];
+        foreach ($stats['results'] as $result => $count) {
+            $judgingResults[] = [
+                'label' => $result,
+                'value' => $count,
+                'color' => self::RESULT_COLORS[$result] ?? 'grey',
+            ];
+        }
+
+        $submissionStats = [];
+        foreach (self::SUBMISSION_RESULT_ORDER as $result) {
+            $submissionStats[] = [
+                'key' => $result,
+                'color' => self::RESULT_COLORS[$result],
+                'values' => [],
+            ];
+        }
+
+        $submissionItems = [];
+        foreach ($stats['submissions'] as $submission) {
+            $submissionItems[] = [
+                'result' => $submission->getResult(),
+                'submittime' => $submission->getSubmittime(),
+            ];
+        }
+
+        $stats['chartData'] = [
+            'runMaxTimes' => $runMaxTimes,
+            'timelimit' => $stats['timelimit'],
+            'judgingUrlTemplate' => $this->generateUrl('jury_submission_by_judging', ['jid' => '_JUDGING_ID_']),
+            'judgingResults' => $judgingResults,
+            'submissionStats' => $submissionStats,
+            'contestStartTime' => $contest->getStarttime(),
+            'contestDurationSeconds' => (int)ceil($contest->getEndtime() - $contest->getStarttime()),
+            'submissions' => $submissionItems,
+        ];
+
+        return $this->render('jury/analysis/problem.html.twig', $stats);
     }
 
     #[Route(path: '/languages', name: 'analysis_languages')]

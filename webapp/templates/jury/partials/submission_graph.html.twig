@@ -48,17 +48,8 @@
     {% endif %}
 </div>
 
+<script id="submission-graph-data" type="application/json">{{ submissionGraphData | jsonHex }}</script>
 <script>
-    {% set colors = {
-        'correct':        '#28a745',
-        'wrong-answer':   '#dc3545',
-        'timelimit':      'orange',
-        'run-error':      '#ff3399',
-        'compiler-error': 'grey',
-        'no-output':      'purple',
-        'frozen':         'blue',
-        'output-limit':   'black',
-    } %}
     function create_chart(data, maxY) {
         var tickStep = Math.floor(maxY/5);
         if (maxY <= 2) {
@@ -82,7 +73,7 @@
             .showLegend(false)
         ;
         var tickValues = [];
-        for (i = 0; i <= maxY; i += tickStep) {
+        for (var i = 0; i <= maxY; i += tickStep) {
             tickValues.push(i);
         }
         chart.yAxis
@@ -97,145 +88,87 @@
     }
 
     $(function () {
-        var maxY = {{ timelimit }};
-        {% for judging in judgings %}
-        maxY = Math.max(maxY, {{ maxRunTimes[judging.judgingId]|default(0) }});
-        {% endfor %}
-        {% if judgings|length > 1 %}
-        var run_max_times = [
-            {
-                key: "Max Runtime",
-                values: [
-                    {% for judging in judgings | filter(judging => judging.result and judging.result != 'aborted') %}
-                    {
-                        "label": "j{{ judging.judgingid }} ({{ judging.result }})",
-                        "value": {{ maxRunTimes[judging.judgingId]|default(0) }},
-                        "color": "{{ colors[judging.result] }}",
-                    },
-                    {% endfor %}
-                ]
-            }
-        ];
-        nv.addGraph(function () {
-            var chart = create_chart(run_max_times, maxY);
-            chart.tooltip.contentGenerator(function (obj) {
-                var format = d3.format(".3f");
-                return "<b>" + obj.data.label + "</b><br><b>max runtime:</b> " + format(obj.data.value) + "s";
-            });
-            chart.xAxis.axisLabel("Judging");
-            d3.select('#maxruntime svg')
-                .datum(run_max_times)
-                .call(chart);
-            var svgsize = chart.container.clientWidth || chart.container.parentNode.clientWidth;
-            var chartStart = chart.margin().left;
-            var chartEnd = +svgsize - chart.margin().right;
-            var chartWidth = chartEnd - chartStart;
-            var barWidth = chartWidth / {{ judgings | filter(judging => judging.result and judging.result != 'aborted') | length }};
-            {% for judging in judgings | filter(judging => judging.result and judging.result != 'aborted') %}
-            d3.select('#maxruntime svg')
-                .append('line')
-                .attr({
-                    x1: chartStart + {{ loop.index0 }} * barWidth,
-                    y1: chart.yAxis.scale()({{ timelimits[judging.judgingid] }}) + chart.margin().top,
-                    x2: chartStart + (1 + {{ loop.index0 }}) * barWidth,
-                    y2: chart.yAxis.scale()({{ timelimits[judging.judgingid] }}) + chart.margin().top,
-                })
-                .style("stroke", "#F00")
-            {% if timelimits[judging.judgingid] != timelimit %}
-                .style("stroke-dasharray", "3 3")
-            {% endif %}
-                .style("stroke-width", "2px");
-            {% endfor %}
-            nv.utils.windowResize(chart.update);
-            return chart;
-        });
-        {% endif %}
+        const graphData = JSON.parse(document.getElementById('submission-graph-data').textContent);
+        const maxY = graphData.maxY;
+        const format = d3.format('.3f');
 
-        {% if selectedJudging is not null %}
-        var testcase_times = [
-            {
-                key: "Runtime",
-                values: [
-                    {% for run in runs %}
-                    {
-                        "label": "{{ run.rank }}",
-                        "value": {% if run.firstJudgingRun %}{{ run.firstJudgingRun.runtime|default(0) }}{% else %}0{% endif %},
-                        "color": "{% if run.firstJudgingRun %}{{ colors[run.firstJudgingRun.runresult]|default('grey') }}{% else %}grey{% endif %}",
-                        "description": "{{ run.description(true)|default(run.rank)|escape("js") }}",
-                    },
-                    {% endfor %}
-                ]
-            }
-        ];
-        nv.addGraph(function () {
-            var chart = create_chart(testcase_times, maxY);
-            chart.tooltip.contentGenerator(function (obj) {
-                var format = d3.format(".3f");
-                return "<b>Testcase " + obj.data.description + "</b><br><b>Runtime:</b> " + format(obj.data.value) + "s";
+        if (graphData.maxRuntimes !== null) {
+            var run_max_times = [{ key: 'Max Runtime', values: graphData.maxRuntimes }];
+            nv.addGraph(function () {
+                var chart = create_chart(run_max_times, maxY);
+                setChartTooltip(chart, function (obj, tooltip) {
+                    tooltip.append('b').text(obj.data.label);
+                    tooltip.append('br');
+                    tooltip.append('b').text('max runtime:');
+                    tooltip.append('span').text(' ' + format(obj.data.value) + 's');
+                });
+                chart.xAxis.axisLabel('Judging');
+                d3.select('#maxruntime svg')
+                    .datum(run_max_times)
+                    .call(chart);
+                var svgsize = chart.container.clientWidth || chart.container.parentNode.clientWidth;
+                var chartStart = chart.margin().left;
+                var chartEnd = +svgsize - chart.margin().right;
+                var chartWidth = chartEnd - chartStart;
+                var barWidth = chartWidth / graphData.maxRuntimes.length;
+                graphData.maxRuntimes.forEach(function (judging, idx) {
+                    var line = d3.select('#maxruntime svg')
+                        .append('line')
+                        .attr({
+                            x1: chartStart + idx * barWidth,
+                            y1: chart.yAxis.scale()(judging.timelimit) + chart.margin().top,
+                            x2: chartStart + (1 + idx) * barWidth,
+                            y2: chart.yAxis.scale()(judging.timelimit) + chart.margin().top,
+                        })
+                        .style('stroke', '#F00')
+                        .style('stroke-width', '2px');
+                    if (judging.timelimit !== graphData.timelimit) {
+                        line.style('stroke-dasharray', '3 3');
+                    }
+                });
+                nv.utils.windowResize(chart.update);
+                return chart;
             });
-            chart.xAxis.axisLabel("testcase rank");
-            d3.select('#testcaseruntime svg')
-                .datum(testcase_times)
-                .call(chart);
-            var svgsize = chart.container.clientWidth || chart.container.parentNode.clientWidth;
-            var line = d3.select('#testcaseruntime svg')
-                .append('line')
-                .attr({
-                    x1: chart.margin().left,
-                    y1: chart.yAxis.scale()({{ timelimit }}) + chart.margin().top,
-                    x2: +svgsize - chart.margin().right,
-                    y2: chart.yAxis.scale()({{ timelimit }}) + chart.margin().top,
-                })
-                .style("stroke", "#F00")
-                .style("stroke-width", "2px");
-            nv.utils.windowResize(chart.update);
-            return chart;
-        });
-        {% endif %}
+        }
 
-        {# TODO: merge this in the above graph? #}
-        {% if externalJudgement is not null and externalJudgement.result is not null %}
-        var external_times = [
-            {
-                key: "Runtime",
-                values: [
-                    {% for run in externalRuns %}
-                    {
-                        "label": "{{ run.rank }}",
-                        "value": {% if run.firstExternalRun %}{{ run.firstExternalRun.runtime|default(0) }}{% else %}0{% endif %},
-                        "color": "{% if run.firstExternalRun %}{{ colors[run.firstExternalRun.result]|default('grey') }}{% else %}grey{% endif %}",
-                        "description": "{{ run.description|default(run.rank) }}",
-                    },
-                    {% endfor %}
-                ]
-            }
-        ];
-        nv.addGraph(function () {
-            var chart = create_chart(external_times, maxY);
-            chart.tooltip.contentGenerator(function (obj) {
-                var format = d3.format(".3f");
-                return "<b>Testcase " + obj.data.description + "</b><br><b>Runtime:</b> " + format(obj.data.value) + "s";
+        function addTestcaseChart(selector, axisLabel, values) {
+            var chartData = [{ key: 'Runtime', values: values }];
+            nv.addGraph(function () {
+                var chart = create_chart(chartData, maxY);
+                setChartTooltip(chart, function (obj, tooltip) {
+                    tooltip.append('b').text('Testcase ' + obj.data.description);
+                    tooltip.append('br');
+                    tooltip.append('b').text('Runtime:');
+                    tooltip.append('span').text(' ' + format(obj.data.value) + 's');
+                });
+                chart.xAxis.axisLabel(axisLabel);
+                d3.select(selector)
+                    .datum(chartData)
+                    .call(chart);
+                var svgsize = chart.container.clientWidth || chart.container.parentNode.clientWidth;
+                d3.select(selector)
+                    .append('line')
+                    .attr({
+                        x1: chart.margin().left,
+                        y1: chart.yAxis.scale()(graphData.timelimit) + chart.margin().top,
+                        x2: +svgsize - chart.margin().right,
+                        y2: chart.yAxis.scale()(graphData.timelimit) + chart.margin().top,
+                    })
+                    .style('stroke', '#F00')
+                    .style('stroke-width', '2px');
+                nv.utils.windowResize(chart.update);
+                return chart;
             });
-            chart.xAxis.axisLabel("Testcase Rank");
-            d3.select('#externalruntime svg')
-                .datum(external_times)
-                .call(chart);
-            var svgsize = chart.container.clientWidth || chart.container.parentNode.clientWidth;
-            var line = d3.select('#externalruntime svg')
-                .append('line')
-                .attr({
-                    x1: chart.margin().left,
-                    y1: chart.yAxis.scale()({{ timelimit }}) + chart.margin().top,
-                    x2: +svgsize - chart.margin().right,
-                    y2: chart.yAxis.scale()({{ timelimit }}) + chart.margin().top,
-                })
-                .style("stroke", "#F00")
-                .style("stroke-width", "2px");
-            nv.utils.windowResize(chart.update);
-            return chart;
-        });
-        {% endif %}
-    })
+        }
+
+        if (graphData.testcases !== null) {
+            addTestcaseChart('#testcaseruntime svg', 'testcase rank', graphData.testcases);
+        }
+
+        if (graphData.externalTestcases !== null) {
+            addTestcaseChart('#externalruntime svg', 'Testcase Rank', graphData.externalTestcases);
+        }
+    });
 </script>
 
 {% include 'jury/analysis/download_graphs.html.twig' %}

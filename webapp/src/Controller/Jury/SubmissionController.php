@@ -829,7 +829,107 @@ class SubmissionController extends BaseController
             }
         }
 
+        $twigData['submissionGraphData'] = $this->buildSubmissionGraphData(
+            $submission,
+            $judgings,
+            $maxRunTimes,
+            $timelimits,
+            $selectedJudging,
+            $runs,
+            $externalJudgement ?: null,
+            $externalRuns,
+        );
+
         return $this->render('jury/submission.html.twig', $twigData);
+    }
+
+    /**
+     * @param Judging[] $judgings
+     * @param array<int, float|null> $maxRunTimes
+     * @param array<int, float|int> $timelimits
+     * @param Testcase[] $runs
+     * @param Testcase[] $externalRuns
+     * @return array<string, mixed>
+     */
+    private function buildSubmissionGraphData(
+        Submission $submission,
+        array $judgings,
+        array $maxRunTimes,
+        array $timelimits,
+        ?Judging $selectedJudging,
+        array $runs,
+        ?ExternalJudgement $externalJudgement,
+        array $externalRuns,
+    ): array {
+        $colors = [
+            'correct'        => '#28a745',
+            'wrong-answer'   => '#dc3545',
+            'timelimit'      => 'orange',
+            'run-error'      => '#ff3399',
+            'compiler-error' => 'grey',
+            'no-output'      => 'purple',
+            'frozen'         => 'blue',
+            'output-limit'   => 'black',
+        ];
+
+        $timelimit = $submission->getProblem()->getTimelimit() * $submission->getLanguage()->getTimeFactor();
+        $maxY = $timelimit;
+        foreach ($judgings as $judging) {
+            $maxY = max($maxY, (float)($maxRunTimes[$judging->getJudgingid()] ?? 0));
+        }
+
+        $maxRuntimeValues = null;
+        if (count($judgings) > 1) {
+            $maxRuntimeValues = [];
+            foreach ($judgings as $judging) {
+                $result = $judging->getResult();
+                if (!$result || $result === 'aborted') {
+                    continue;
+                }
+                $maxRuntimeValues[] = [
+                    'label' => 'j' . $judging->getJudgingid() . ' (' . $result . ')',
+                    'value' => $maxRunTimes[$judging->getJudgingid()] ?? 0,
+                    'color' => $colors[$result] ?? 'grey',
+                    'timelimit' => $timelimits[$judging->getJudgingid()] ?? $timelimit,
+                ];
+            }
+        }
+
+        $testcaseValues = null;
+        if ($selectedJudging !== null) {
+            $testcaseValues = [];
+            foreach ($runs as $run) {
+                $firstRun = $run->getFirstJudgingRun();
+                $testcaseValues[] = [
+                    'label' => (string)$run->getRank(),
+                    'value' => $firstRun ? ($firstRun->getRuntime() ?? 0) : 0,
+                    'color' => $firstRun ? ($colors[$firstRun->getRunresult()] ?? 'grey') : 'grey',
+                    'description' => $run->getDescription(true) ?: $run->getRank(),
+                ];
+            }
+        }
+
+        $externalValues = null;
+        if ($externalJudgement !== null && $externalJudgement->getResult() !== null) {
+            $externalValues = [];
+            foreach ($externalRuns as $run) {
+                $firstRun = $run->getFirstExternalRun();
+                $externalValues[] = [
+                    'label' => (string)$run->getRank(),
+                    'value' => $firstRun ? $firstRun->getRuntime() : 0,
+                    'color' => $firstRun ? ($colors[$firstRun->getResult()] ?? 'grey') : 'grey',
+                    'description' => $run->getDescription(true) ?: $run->getRank(),
+                ];
+            }
+        }
+
+        return [
+            'timelimit' => $timelimit,
+            'maxY' => $maxY,
+            'maxRuntimes' => $maxRuntimeValues,
+            'testcases' => $testcaseValues,
+            'externalTestcases' => $externalValues,
+        ];
     }
 
     #[Route(path: '/request-full-debug/{jid}', name: 'request_full_debug', methods: ['POST'])]
