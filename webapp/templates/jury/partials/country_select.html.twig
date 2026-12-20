@@ -1,5 +1,5 @@
 <script>
-    var alpha3_alpha2_country_mapping = {{ alpha3_alpha2_country_mapping | json_encode | raw }};
+    var alpha3_alpha2_country_mapping = {{ alpha3_alpha2_country_mapping | jsonHex }};
 
     var template = function(element) {
         var imgBase = "{{ asset('flags/4x3/nl.svg') }}";

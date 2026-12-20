@@ -765,6 +765,13 @@ class TwigExtensionTest extends TestCase
         self::assertStringContainsString('--badge-bg: #F5F5F5', $vars);
     }
 
+    public function testJsonHexEscapesScriptBreakoutCharacters(): void
+    {
+        $encoded = $this->twigExtension->jsonHex('</script>&"\\x3c');
+
+        self::assertSame('"\u003C\/script\u003E\u0026\"\\\\x3c"', $encoded);
+    }
+
     /**
      * The submission's external id lands in a script block, and in shadow mode it comes from
      * the remote CCS without ever passing the validator.

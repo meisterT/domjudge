@@ -1363,6 +1363,17 @@ EOF;
         );
     }
 
+    /**
+     * Encode a value as JSON safe for <script> and <script type="application/json"> tags.
+     * Escapes <, >, and & so data cannot break out of a script element.
+     * For HTML attributes, use `json_encode | escape('html_attr')` instead.
+     */
+    #[AsTwigFilter('jsonHex', isSafe: ['html'])]
+    public function jsonHex(mixed $value): string
+    {
+        return json_encode($value, JSON_HEX_TAG | JSON_HEX_AMP | JSON_INVALID_UTF8_SUBSTITUTE | JSON_THROW_ON_ERROR);
+    }
+
     #[AsTwigFilter('relativePath')]
     public function relativePath(string $path, bool $relative = true): string
     {
