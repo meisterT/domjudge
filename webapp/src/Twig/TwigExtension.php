@@ -1364,6 +1364,33 @@ EOF;
     }
 
     /**
+     * Build extension and entry point lookup lists for client-side language detection.
+     * Uses pair lists instead of maps so numeric extensions and keys like "__proto__" behave safely.
+     *
+     * @param iterable<\App\Entity\Language> $languages
+     * @return array{extensions: list<array{string, string}>, entryPoints: list<array{string, string}>}
+     */
+    #[AsTwigFilter('languageDetectData')]
+    public function languageDetectData(iterable $languages): array
+    {
+        $extensions = [];
+        $entryPoints = [];
+        foreach ($languages as $language) {
+            $externalId = $language->getExternalid();
+            foreach ($language->getExtensions() as $extension) {
+                $extensions[] = [strtolower($extension), $externalId];
+            }
+            if ($language->getRequireEntryPoint()) {
+                $entryPoints[] = [$externalId, $language->getEntryPointDescription() ?: 'Entry point'];
+            }
+        }
+        return [
+            'extensions' => $extensions,
+            'entryPoints' => $entryPoints,
+        ];
+    }
+
+    /**
      * Encode a value as JSON safe for <script> and <script type="application/json"> tags.
      * Escapes <, >, and & so data cannot break out of a script element.
      * For HTML attributes, use `json_encode | escape('html_attr')` instead.

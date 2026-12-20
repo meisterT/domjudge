@@ -23,7 +23,12 @@
             {% endif %}
 
             {% if show_icat and icat_url and submission.contestProblem %}
-                <button class="btn btn-outline-secondary btn-sm" id="post-to-icat">
+                <button class="btn btn-outline-secondary btn-sm" id="post-to-icat"
+                        data-icat-url="{{ icat_url }}/insert_entry.php"
+                        data-icat-user="{{ app.user.username }}"
+                        data-icat-teamid="{{ submission.team.teamid }}"
+                        data-icat-probid="{{ submission.contestProblem.shortname }}"
+                        data-icat-submissionid="{{ submission.externalid }}">
                     <i class="fas fa-external-link-alt"></i> post to iCAT
                 </button>
             {% endif %}

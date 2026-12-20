@@ -29,14 +29,7 @@
         window.editorThemeFolder = '{{ asset('js/monaco/themes') }}'.replace(/\?.*/, '');
     </script>
     {% if previousNext is defined %}
-        <script>
-            {% if previousNext.previous %}
-            window.previousEntity = '{{ previousNext.previous }}';
-            {% endif %}
-            {% if previousNext.next %}
-            window.nextEntity = '{{ previousNext.next }}';
-            {% endif %}
-        </script>
+        <script id="previous-next-data" type="application/json">{{ previousNext | jsonHex }}</script>
     {% endif %}
     <script>
         $(function () {

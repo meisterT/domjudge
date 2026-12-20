@@ -757,23 +757,6 @@
                 form_action: path('jury_judging_verify', {judgingId: selectedJudging.judgingid}),
                 show_form: not (verificationRequired and selectedJudging.verified and selectedJudging.valid),
                 show_icat: true} %}
-            {% if submission.contestProblem and icat_url %}
-                <script>
-                    $(function () {
-                        $('#post-to-icat').on('click', function () {
-                            postVerifyCommentToICAT(
-                                '{{ icat_url }}/insert_entry.php',
-                                '{{ app.user.username }}',
-                                '{{ submission.team.teamid }}',
-                                '{{ submission.contestProblem.shortname }}',
-                                '{{ submission.externalid }}'
-                            );
-                            alert('Comment posted to iCAT.');
-                            return false;
-                        });
-                    });
-                </script>
-            {% endif %}
         {% elseif selectedJudging is not null %}
             <div class="alert alert-warning">Judging is not ready yet!</div>
         {% endif %}

@@ -456,6 +456,24 @@ function initFavouriteTeams()
 // ICPC analyst setup, to automatically include an analyst's comment
 // on the submission in the iCAT system.
 // Note that team,prob,submission IDs are as expected by iCAT.
+function lookupLanguageDetect(listName, key) {
+    const el = document.getElementById('language-detect-data');
+    if (!el) {
+        return '';
+    }
+    const data = JSON.parse(el.textContent);
+    const match = data[listName].find(function (entry) { return entry[0] === key; });
+    return match ? match[1] : '';
+}
+
+function getMainExtension(ext) {
+    return lookupLanguageDetect('extensions', ext);
+}
+
+function getEntryPoint(mainext) {
+    return lookupLanguageDetect('entryPoints', mainext);
+}
+
 function postVerifyCommentToICAT(url, user, teamid, probid, submissionid)
 {
     var msg = document.getElementById("comment");
@@ -491,6 +509,15 @@ function postVerifyCommentToICAT(url, user, teamid, probid, submissionid)
 
     form.submit();
 }
+
+$(function () {
+    $(document).on('click', '#post-to-icat', function () {
+        const d = this.dataset;
+        postVerifyCommentToICAT(d.icatUrl, d.icatUser, d.icatTeamid, d.icatProbid, d.icatSubmissionid);
+        alert('Comment posted to iCAT.');
+        return false;
+    });
+});
 
 function toggleExpand(event)
 {
@@ -998,19 +1025,21 @@ function initializeKeyboardShortcuts() {
         }
 
         if (!ignore && !e.shiftKey && (key === 'j' || key === 'k')) {
+            var previousNextElement = document.getElementById('previous-next-data');
+            var previousNext = previousNextElement ? JSON.parse(previousNextElement.textContent) : null;
             var parts = window.location.href.split('/');
             var lastPart = parts[parts.length - 1];
             var params = lastPart.split('?');
             if (key === 'j') {
-                if (!window.nextEntity) {
+                if (!previousNext || !previousNext.next) {
                     return;
                 }
-                parts[parts.length - 1] = window.nextEntity;
+                parts[parts.length - 1] = previousNext.next;
             } else if (key === 'k') {
-                if (!window.previousEntity) {
+                if (!previousNext || !previousNext.previous) {
                     return;
                 }
-                parts[parts.length - 1] = window.previousEntity;
+                parts[parts.length - 1] = previousNext.previous;
             }
             if (params.length > 1) {
                 parts[parts.length - 1] += '?' + params[1];
